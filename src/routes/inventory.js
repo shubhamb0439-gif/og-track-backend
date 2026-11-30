@@ -719,9 +719,12 @@ router.post('/items/issue-batch', async (req, res) => {
 // quantity becomes normal, FIFO-consumable stock again, not a separate pool.
 router.post('/items/:id/receive-from-customer', async (req, res) => {
   try {
-    const { quantity, details, returnDate, customerId, unitCost } = req.body;
+    const { quantity, details, returnDate, customerId, vendorId, unitCost } = req.body;
     if (quantity == null || Number(quantity) <= 0) {
       return res.status(400).json({ error: 'quantity is required and must be positive' });
+    }
+    if (!customerId && !vendorId) {
+      return res.status(400).json({ error: 'Select a customer or a vendor' });
     }
     const item = await req.db('inv_items').where({ id: req.params.id }).first();
     if (!item) return res.status(404).json({ error: 'Item not found' });
@@ -731,6 +734,12 @@ router.post('/items/:id/receive-from-customer', async (req, res) => {
       const customer = await req.db('customers').where({ id: customerId }).first();
       if (!customer) return res.status(400).json({ error: 'Customer not found' });
       customerName = customer.name;
+    }
+    let vendorName = null;
+    if (vendorId) {
+      const vendor = await req.db('inv_vendors').where({ id: vendorId }).first();
+      if (!vendor) return res.status(400).json({ error: 'Vendor not found' });
+      vendorName = vendor.name;
     }
 
     const lotId = await createLot(req.db, {
@@ -744,6 +753,7 @@ router.post('/items/:id/receive-from-customer', async (req, res) => {
       id: returnId, item_id: req.params.id, lot_id: lotId, quantity,
       return_date: returnDate || new Date(), details: details || null,
       customer_id: customerId || null, customer_name: customerName,
+      vendor_id: vendorId || null, vendor_name: vendorName,
       created_by: req.user?.userId || null,
     });
     await recomputeItemStock(req.db, req.params.id);
@@ -760,9 +770,12 @@ router.post('/items/:id/receive-from-customer', async (req, res) => {
 // valued at that item's own current average cost automatically.
 router.post('/items/receive-from-customer-batch', async (req, res) => {
   try {
-    const { customerId, returnDate, details, lines } = req.body;
+    const { customerId, vendorId, returnDate, details, lines } = req.body;
     if (!Array.isArray(lines) || !lines.length) {
       return res.status(400).json({ error: 'At least one line item is required' });
+    }
+    if (!customerId && !vendorId) {
+      return res.status(400).json({ error: 'Select a customer or a vendor' });
     }
     for (const line of lines) {
       if (!line.itemId || line.quantity == null || Number(line.quantity) <= 0) {
@@ -774,6 +787,12 @@ router.post('/items/receive-from-customer-batch', async (req, res) => {
       const customer = await req.db('customers').where({ id: customerId }).first();
       if (!customer) return res.status(400).json({ error: 'Customer not found' });
       customerName = customer.name;
+    }
+    let vendorName = null;
+    if (vendorId) {
+      const vendor = await req.db('inv_vendors').where({ id: vendorId }).first();
+      if (!vendor) return res.status(400).json({ error: 'Vendor not found' });
+      vendorName = vendor.name;
     }
     const itemsById = new Map();
     for (const line of lines) {
@@ -797,6 +816,7 @@ router.post('/items/receive-from-customer-batch', async (req, res) => {
         id: returnId, batch_id: batchId, item_id: line.itemId, lot_id: lotId, quantity: line.quantity,
         return_date: returnDate || new Date(), details: details || null,
         customer_id: customerId || null, customer_name: customerName,
+        vendor_id: vendorId || null, vendor_name: vendorName,
         created_by: req.user?.userId || null,
       });
       await recomputeItemStock(req.db, line.itemId);
@@ -814,6 +834,7 @@ router.get('/returns', async (req, res) => {
     let q = req.db('inv_stock_returns');
     if (req.query.itemId) q = q.where({ item_id: req.query.itemId });
     if (req.query.customerId) q = q.where({ customer_id: req.query.customerId });
+    if (req.query.vendorId) q = q.where({ vendor_id: req.query.vendorId });
     if (req.query.dateFrom) q = q.where('return_date', '>=', req.query.dateFrom);
     if (req.query.dateTo) q = q.where('return_date', '<=', req.query.dateTo);
     const rows = await q.orderBy('return_date', 'desc').orderBy('created_at', 'desc');
@@ -825,6 +846,7 @@ router.get('/returns', async (req, res) => {
       itemCode: itemById.get(r.item_id)?.item_code || null,
       quantity: Number(r.quantity), returnDate: r.return_date, details: r.details,
       customerId: r.customer_id, customerName: r.customer_name,
+      vendorId: r.vendor_id, vendorName: r.vendor_name,
       createdBy: r.created_by, createdAt: r.created_at,
     })));
   } catch (e) { res.status(500).json({ error: e.message }); }
