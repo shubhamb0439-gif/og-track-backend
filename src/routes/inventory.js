@@ -1000,6 +1000,63 @@ router.get('/purchases/:id/receipts', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// PATCH /purchases/:id/receipts/:lotId — correct the received date of one
+// existing purchase receipt (stock lot). Body: { receivedDate: 'YYYY-MM-DD' }.
+// Only the date changes — quantities, costs and stock levels are untouched.
+// If the purchase is fully received, its received_date is set to the latest
+// receipt date. The date string goes straight to the DATE columns (no JS
+// Date / timezone conversion). Inventory has no audit table, so the change
+// (old date, new date, user) is written to the server log.
+router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
+  try {
+    const purchase = await req.db('inv_purchases').where({ id: req.params.id }).first();
+    if (!purchase) return res.status(404).json({ error: 'Purchase not found' });
+
+    const parsedDate = parseReceivedDate(req.body.receivedDate, purchase);
+    if (parsedDate.error) return res.status(400).json({ error: parsedDate.error, code: 'INVALID_RECEIVED_DATE' });
+    if (!parsedDate.date) return res.status(400).json({ error: 'receivedDate is required (YYYY-MM-DD).', code: 'INVALID_RECEIVED_DATE' });
+    const newDate = parsedDate.date;
+
+    // The lot must be a purchase receipt on one of THIS purchase's lines.
+    const lot = await req.db('inv_stock_lots').where({ id: req.params.lotId }).first();
+    const line = lot && lot.source === 'purchase' && lot.purchase_item_id
+      ? await req.db('inv_purchase_items').where({ id: lot.purchase_item_id, purchase_id: purchase.id }).first()
+      : null;
+    if (!line) return res.status(404).json({ error: 'Receipt not found on this purchase' });
+
+    const oldDate = toDateOnlyString(lot.received_date);
+    await req.db.transaction(async (trx) => {
+      await trx('inv_stock_lots').where({ id: lot.id }).update({ received_date: newDate });
+
+      if (purchase.status === 'received') {
+        const lineIds = (await trx('inv_purchase_items').where({ purchase_id: purchase.id })).map((l) => l.id);
+        const lots = await trx('inv_stock_lots').whereIn('purchase_item_id', lineIds)
+          .andWhere({ source: 'purchase' }).select('received_date');
+        const latest = lots.map((l) => toDateOnlyString(l.received_date)).filter(Boolean).sort().pop();
+        if (latest) {
+          await trx('inv_purchases').where({ id: purchase.id }).update({ received_date: latest, updated_at: new Date() });
+        }
+      }
+    });
+
+    console.info(`[inventory] receipt date changed: purchase=${purchase.id} (${purchase.po_number || '-'}) lot=${lot.id} `
+      + `${oldDate} -> ${newDate} by user=${req.user?.userId || 'unknown'} company=${req.company?.slug}`);
+
+    const saved = await req.db('inv_purchases').where({ id: purchase.id }).first();
+    const savedLot = await req.db('inv_stock_lots').where({ id: lot.id }).first();
+    req.io.to(req.company.slug).emit('inv:purchase_updated', mapPurchase(saved));
+    res.json({
+      ...mapPurchase(saved),
+      receipt: {
+        lotId: savedLot.id, lotRef: savedLot.lot_ref, purchaseItemId: savedLot.purchase_item_id, itemId: savedLot.item_id,
+        quantityReceived: Number(savedLot.quantity_received),
+        invoiceNumber: savedLot.invoice_number || null,
+        receivedDate: savedLot.received_date, previousReceivedDate: oldDate, createdAt: savedLot.created_at,
+      },
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 router.post('/purchases', async (req, res) => {
   try {
     const { poNumber, vendorId, orderDate, expectedDate, invoiceNumber, currency, notes, lines } = req.body;
