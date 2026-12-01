@@ -1822,6 +1822,35 @@ async function nextOrderNumber(db) {
   return 'SORD-' + String(next).padStart(4, '0');
 }
 
+// Bare YYYY-MM-DD strings come from the Orders page's/export's date-range
+// picker, which lets someone pick calendar dates the way they experience
+// them — IST, this business's one real locale (same reasoning as
+// engine.js's own IST anchoring for AIDA's date-range tool calls). A plain
+// `new Date('2026-11-30')` parses as UTC midnight, not IST midnight — since
+// sitara_orders.created_at is stored as a real UTC instant, that silently
+// excludes every order from 5:30am IST on the named END date onward
+// (05:30 IST = 00:00 UTC), which is why a "20th to 30th Nov" export was
+// coming back with zero orders for the entire 30th. AIDA's own tool calls
+// already send full ISO datetimes pre-computed in UTC for IST boundaries
+// (engine.js), so a value that already contains a time component is passed
+// through untouched — only a bare date string gets this treatment.
+const IST_OFFSET = '+05:30';
+function parseCreatedFrom(value) {
+  if (!value) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return new Date(`${value}T00:00:00.000${IST_OFFSET}`);
+  return new Date(value);
+}
+function parseCreatedToExclusive(value) {
+  if (!value) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    // Inclusive of the WHOLE IST calendar day named — the exclusive upper
+    // bound is the start of the NEXT IST day, not this day's own midnight.
+    const startOfDay = new Date(`${value}T00:00:00.000${IST_OFFSET}`);
+    return new Date(startOfDay.getTime() + 24 * 60 * 60 * 1000);
+  }
+  return new Date(value);
+}
+
 // Shared by GET /orders and GET /orders/export so the export always matches
 // exactly what the Orders list page's own filters would show — one place to
 // keep both in sync instead of two copies drifting apart.
@@ -1842,8 +1871,8 @@ function applyOrderFilters(req, q) {
   // actual range, e.g. "today" = today's date through tomorrow's, so this
   // stays a general date-range filter rather than a single hardcoded
   // "today" special case.
-  if (req.query.createdFrom) q = q.where('sitara_orders.created_at', '>=', new Date(req.query.createdFrom));
-  if (req.query.createdTo) q = q.where('sitara_orders.created_at', '<', new Date(req.query.createdTo));
+  if (req.query.createdFrom) q = q.where('sitara_orders.created_at', '>=', parseCreatedFrom(req.query.createdFrom));
+  if (req.query.createdTo) q = q.where('sitara_orders.created_at', '<', parseCreatedToExclusive(req.query.createdTo));
   // "Type of product" filter (Orders page) — an order has no product of
   // its own, only line items, so this matches any order with at least one
   // sitara_order_items row for the given product.

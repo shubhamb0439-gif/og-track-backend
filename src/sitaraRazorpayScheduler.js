@@ -18,7 +18,21 @@ const sitaraRoutes = require('./routes/sitara');
  * Reuses routes/sitara.js's listAllRazorpayPayments/syncRazorpayPayment
  * directly (exported from that file for exactly this reason) rather than a
  * second copy of the Razorpay sync logic.
+ *
+ * Bounded to a trailing window (not all-time) — confirmed live 2026-12-01:
+ * a run with no from/to pulls the store's ENTIRE payment history (hundreds+
+ * of payments going back to September) and re-syncs every single one, every
+ * single day. Real, recently-captured payments (seconds-old exact
+ * amount+time matches, independently re-verified) were STILL sitting
+ * unmatched days later despite this scheduler supposedly running daily —
+ * consistent with a long, unbounded run not reliably completing all the way
+ * through before the next trigger/App Service recycle. A trailing window
+ * comfortably covers the known worst-case webhook delay (10-26 days, per
+ * this file's own header above) while keeping each run fast enough to
+ * actually finish. Deeper historical catch-up still exists via the manual
+ * POST /razorpay/backfill endpoint, which intentionally stays unbounded.
  */
+const BACKFILL_WINDOW_MS = 45 * 24 * 60 * 60 * 1000; // 45 days
 
 let pollTimer = null;
 let running = false;
@@ -32,7 +46,8 @@ async function runBackfill() {
     const db = await getTenantDbByName(company.db_name);
     const io = require('./aida/jobs/jobRunner').getIo();
 
-    const payments = await sitaraRoutes.listAllRazorpayPayments();
+    const from = Math.floor((Date.now() - BACKFILL_WINDOW_MS) / 1000);
+    const payments = await sitaraRoutes.listAllRazorpayPayments({ from });
     let succeeded = 0;
     const failures = [];
     for (const entity of payments) {

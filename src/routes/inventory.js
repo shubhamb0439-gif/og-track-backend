@@ -598,6 +598,8 @@ router.post('/items/:id/issue', async (req, res) => {
     if (quantity == null || Number(quantity) <= 0) {
       return res.status(400).json({ error: 'quantity is required and must be positive' });
     }
+    const invoiceNumber = typeof req.body.invoiceNumber === 'string' ? req.body.invoiceNumber.trim() : '';
+    if (invoiceNumber.length > 100) return res.status(400).json({ error: 'Invoice number must be 100 characters or fewer.' });
     const item = await req.db('inv_items').where({ id: req.params.id }).first();
     if (!item) return res.status(404).json({ error: 'Item not found' });
 
@@ -619,6 +621,7 @@ router.post('/items/:id/issue', async (req, res) => {
       id: issueId, item_id: req.params.id, quantity,
       issue_date: issueDate || new Date(), details: details || null,
       customer_id: customerId || null, customer_name: customerName,
+      invoice_number: invoiceNumber || null,
       created_by: req.user?.userId || null,
     });
     for (const c of consumed) {
@@ -645,6 +648,7 @@ router.get('/issues', async (req, res) => {
     if (req.query.customerId) q = q.where({ customer_id: req.query.customerId });
     if (req.query.dateFrom) q = q.where('issue_date', '>=', req.query.dateFrom);
     if (req.query.dateTo) q = q.where('issue_date', '<=', req.query.dateTo);
+    if (req.query.invoiceNumber) q = q.where('invoice_number', 'like', `%${req.query.invoiceNumber}%`);
     const rows = await q.orderBy('issue_date', 'desc').orderBy('created_at', 'desc');
     const itemIds = [...new Set(rows.map(r => r.item_id))];
     const items = itemIds.length ? await req.db('inv_items').whereIn('id', itemIds) : [];
@@ -654,6 +658,7 @@ router.get('/issues', async (req, res) => {
       itemCode: itemById.get(r.item_id)?.item_code || null,
       quantity: Number(r.quantity), issueDate: r.issue_date, details: r.details,
       customerId: r.customer_id, customerName: r.customer_name,
+      invoiceNumber: r.invoice_number || null,
       createdBy: r.created_by, createdAt: r.created_at,
     })));
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -672,6 +677,8 @@ router.post('/items/issue-batch', async (req, res) => {
     if (!Array.isArray(lines) || !lines.length) {
       return res.status(400).json({ error: 'At least one line item is required' });
     }
+    const invoiceNumber = typeof req.body.invoiceNumber === 'string' ? req.body.invoiceNumber.trim() : '';
+    if (invoiceNumber.length > 100) return res.status(400).json({ error: 'Invoice number must be 100 characters or fewer.' });
     for (const line of lines) {
       if (!line.itemId || line.quantity == null || Number(line.quantity) <= 0) {
         return res.status(400).json({ error: 'Each line needs a valid itemId and a positive quantity' });
@@ -697,6 +704,7 @@ router.post('/items/issue-batch', async (req, res) => {
         id: issueId, batch_id: batchId, item_id: line.itemId, quantity: line.quantity,
         issue_date: issueDate || new Date(), details: details || null,
         customer_id: customerId || null, customer_name: customerName,
+        invoice_number: invoiceNumber || null,
         created_by: req.user?.userId || null,
       });
       for (const c of consumed) {
@@ -729,6 +737,8 @@ router.post('/items/:id/receive-from-customer', async (req, res) => {
     if (!customerId && !vendorId) {
       return res.status(400).json({ error: 'Select a customer or a vendor' });
     }
+    const invoiceNumber = typeof req.body.invoiceNumber === 'string' ? req.body.invoiceNumber.trim() : '';
+    if (invoiceNumber.length > 100) return res.status(400).json({ error: 'Invoice number must be 100 characters or fewer.' });
     const item = await req.db('inv_items').where({ id: req.params.id }).first();
     if (!item) return res.status(404).json({ error: 'Item not found' });
 
@@ -750,6 +760,7 @@ router.post('/items/:id/receive-from-customer', async (req, res) => {
       unitCost: unitCost != null ? Number(unitCost) : (item.avg_cost || 0),
       receivedDate: returnDate || new Date(), source: 'customer_return',
       notes: details || null,
+      invoiceNumber: invoiceNumber || null,
     });
     const returnId = 'ret_' + Date.now();
     await req.db('inv_stock_returns').insert({
@@ -757,6 +768,7 @@ router.post('/items/:id/receive-from-customer', async (req, res) => {
       return_date: returnDate || new Date(), details: details || null,
       customer_id: customerId || null, customer_name: customerName,
       vendor_id: vendorId || null, vendor_name: vendorName,
+      invoice_number: invoiceNumber || null,
       created_by: req.user?.userId || null,
     });
     await recomputeItemStock(req.db, req.params.id);
@@ -780,6 +792,8 @@ router.post('/items/receive-from-customer-batch', async (req, res) => {
     if (!customerId && !vendorId) {
       return res.status(400).json({ error: 'Select a customer or a vendor' });
     }
+    const invoiceNumber = typeof req.body.invoiceNumber === 'string' ? req.body.invoiceNumber.trim() : '';
+    if (invoiceNumber.length > 100) return res.status(400).json({ error: 'Invoice number must be 100 characters or fewer.' });
     for (const line of lines) {
       if (!line.itemId || line.quantity == null || Number(line.quantity) <= 0) {
         return res.status(400).json({ error: 'Each line needs a valid itemId and a positive quantity' });
@@ -813,6 +827,7 @@ router.post('/items/receive-from-customer-batch', async (req, res) => {
         unitCost: item.avg_cost || 0,
         receivedDate: returnDate || new Date(), source: 'customer_return',
         notes: details || null,
+        invoiceNumber: invoiceNumber || null,
       });
       const returnId = 'ret_' + Date.now() + Math.random().toString(36).slice(2, 6);
       await req.db('inv_stock_returns').insert({
@@ -820,6 +835,7 @@ router.post('/items/receive-from-customer-batch', async (req, res) => {
         return_date: returnDate || new Date(), details: details || null,
         customer_id: customerId || null, customer_name: customerName,
         vendor_id: vendorId || null, vendor_name: vendorName,
+        invoice_number: invoiceNumber || null,
         created_by: req.user?.userId || null,
       });
       await recomputeItemStock(req.db, line.itemId);
@@ -840,6 +856,7 @@ router.get('/returns', async (req, res) => {
     if (req.query.vendorId) q = q.where({ vendor_id: req.query.vendorId });
     if (req.query.dateFrom) q = q.where('return_date', '>=', req.query.dateFrom);
     if (req.query.dateTo) q = q.where('return_date', '<=', req.query.dateTo);
+    if (req.query.invoiceNumber) q = q.where('invoice_number', 'like', `%${req.query.invoiceNumber}%`);
     const rows = await q.orderBy('return_date', 'desc').orderBy('created_at', 'desc');
     const itemIds = [...new Set(rows.map(r => r.item_id))];
     const items = itemIds.length ? await req.db('inv_items').whereIn('id', itemIds) : [];
@@ -850,6 +867,7 @@ router.get('/returns', async (req, res) => {
       quantity: Number(r.quantity), returnDate: r.return_date, details: r.details,
       customerId: r.customer_id, customerName: r.customer_name,
       vendorId: r.vendor_id, vendorName: r.vendor_name,
+      invoiceNumber: r.invoice_number || null,
       createdBy: r.created_by, createdAt: r.created_at,
     })));
   } catch (e) { res.status(500).json({ error: e.message }); }

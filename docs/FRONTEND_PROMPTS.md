@@ -3791,3 +3791,107 @@ cancelled.") — show that inline rather than retrying.
 **Verification:** open an existing PO that's already fully "Received," add a new item via the Edit
 Purchase modal, confirm it saves, the new line appears in the PO's item list with 0 received, and
 the PO's status badge now shows "Partial" instead of "Received."
+
+## 66. Inventory → "Inward Outward" — Vendor support on Inward, and an Invoice Number field on both
+
+**Status: backend built and tested (79/80 tests pass, 1 pre-existing skip). Both SQL patches have
+been run against the real tenant database. Builds directly on #60 above — read that one first for
+the base Inward/Outward shape; this only adds new optional fields to the same endpoints.**
+
+### Vendor support (Inward only)
+
+Today's Inward modal only lets you pick a customer. Stock can also come back from a VENDOR (e.g. a
+defective unit sent back for replacement) — add an optional vendor picker alongside the existing
+customer picker in the Inward modal (same vendor data as wherever the Purchase Order module already
+lists vendors, e.g. `GET /api/:slug/inventory/vendors`). **At least one of customer or vendor must
+be picked — both may be picked together**, the backend rejects neither being set with a 400
+(`"Select a customer or a vendor"`).
+
+```
+POST /api/:slug/inventory/items/:id/receive-from-customer
+POST /api/:slug/inventory/items/receive-from-customer-batch
+  body gains: vendorId? (alongside the existing customerId?)
+  -> unchanged response shape
+
+GET /api/:slug/inventory/returns?vendorId=...
+  -> each row gains: vendorId, vendorName (alongside the existing customerId/customerName)
+```
+
+`vendorName` is a point-in-time snapshot (same reasoning as `customerName`) — it keeps showing
+correctly even if that vendor is later renamed. Show both a Customer and a Vendor column in the
+Inward history table; a row may have one, the other, or both filled in, blank/"—" for whichever is
+absent. A vendor id that doesn't exist returns a 400 (`"Vendor not found"`) — show inline.
+
+### Invoice Number (both Inward and Outward)
+
+New optional free-text field on every Inward and Outward form — a single field per submission
+(applies to the whole batch when multiple items are in one submission, not per line), max 100
+characters (the backend 400s with `"Invoice number must be 100 characters or fewer."` past that,
+show it inline).
+
+```
+POST /api/:slug/inventory/items/:id/issue
+POST /api/:slug/inventory/items/issue-batch
+POST /api/:slug/inventory/items/:id/receive-from-customer
+POST /api/:slug/inventory/items/receive-from-customer-batch
+  body gains: invoiceNumber? (string, optional, ≤100 chars)
+
+GET /api/:slug/inventory/issues?invoiceNumber=...
+GET /api/:slug/inventory/returns?invoiceNumber=...
+  -> each row gains: invoiceNumber (string | null)
+  ?invoiceNumber= does a partial, case-insensitive match — wire it into the same search/filter bar
+  the Customer/Vendor filters already use, not a separate exact-match lookup.
+```
+
+Add an "Invoice Number" column to both the Outward and Inward history tables, and an "Invoice
+Number" text input to both modals, right alongside the existing notes/details field. Leaving it
+blank is fine everywhere — every existing row without one just shows blank/"—".
+
+**Verification:** record an Inward return against a vendor only (no customer), confirm it saves and
+shows the vendor's name in history with the customer column blank; record one against both a
+customer and a vendor, confirm both show. Record an Outward issue with an invoice number, confirm it
+shows in Outward history and that filtering by a partial/lowercase fragment of it still finds the
+row. Try a 101-character invoice number and confirm the form shows the inline 400 error rather than
+silently failing.
+
+## 67. Executive Overview dashboard — KPI cards open a details list on click
+
+**Status: backend built and tested (79/80 tests pass, 1 pre-existing skip). No database changes
+were needed at all.** Today clicking any of the 12 KPI cards on the Executive Overview dashboard
+(Total Employees, Present Today, Absent Today, On Leave, Late Check-ins, Remote Workers, Open
+Positions, In Pipeline, Interviews Today, Offers Released, Pending Approvals, Active Projects) does
+nothing. This adds one endpoint that returns the real list of records behind whichever card was
+clicked, so a click can open a modal/drawer showing that list.
+
+```
+GET /api/:slug/dashboard/kpi/:kpiKey?date=YYYY-MM-DD
+  kpiKey: total_employees | present_today | absent_today | on_leave | late_checkins |
+          remote_workers | open_positions | in_pipeline | interviews_today |
+          offers_released | pending_approvals | active_projects
+  date: optional, defaults to today
+
+  -> 200 { kpiKey, title, count, columns: [{ key, label }, ...], rows: [{...}, ...], link }
+     404 { error: "MODULE_DISABLED" }   — if that card's module isn't enabled for this company
+     403                                 — if the logged-in user isn't a superadmin
+     400 { error: "date must be in YYYY-MM-DD format" }
+```
+
+Call this when a card is clicked, using the same `date` the dashboard itself is currently showing
+(so the list's `count` always matches the number already printed on the card — same filters, same
+9:30 AM late-check-in rule, same day, every time). Render the returned `columns`/`rows` as a simple
+table inside a modal or slide-over — `columns` already gives you the right header labels per card,
+no per-kpiKey table layout needs to be hand-built on the frontend. Rows are capped at 500 (sorted
+sensibly), but `count` always reflects the true total even when more than 500 exist — show both
+("Showing 500 of 1,284") if they differ. `link`, when present, names an existing page/view this data
+already has its own fuller view on (e.g. the Attendance or HR module) — show a "View in <module>"
+button using it if you want a way to jump to the fuller page instead of just the inline list.
+
+Two things worth knowing: **"Remote Workers" will currently always show 0 rows** — no attendance
+record in this app is ever actually marked remote today, this is a pre-existing data gap, not a bug
+in this endpoint. And **this whole endpoint is superadmin-only** (403 for anyone else), matching how
+the Executive Overview page itself is already gated today.
+
+**Verification:** for each of the 12 cards, click it and confirm the returned `count` exactly
+matches the number already shown on that card for the same date; confirm a card whose module is
+disabled for a given company 404s with `MODULE_DISABLED` instead of showing an empty list; confirm
+a non-superadmin user gets a 403 rather than seeing the modal at all.
