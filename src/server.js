@@ -37,6 +37,7 @@ const masteradminAzureCostsRoutes = require('./routes/masteradminAzureCosts');
 const zohoRoutes = require('./routes/zoho');
 const usersRoutes = require('./routes/users');
 const tenantSsoRoutes = require('./routes/tenantSso');
+const dashboardRoutes = require('./routes/dashboard');
 const projectsRoutes = require('./routes/projects');
 const bugsRoutes = require('./routes/bugs');
 const sprintsRoutes = require('./routes/sprints');
@@ -150,6 +151,10 @@ app.use('/api/whatsapp', whatsappRoutes);
 // resolveTenant runs first (attaches req.db + req.company), then each module's
 // router. Attendance is additionally gated behind requireModule('attendance').
 app.use('/api/:slug/users', resolveTenant, usersRoutes);
+// Executive Overview KPI drill-down — spans attendance/HR/projects/
+// sub_tickets, each gated per-kpiKey inside dashboardRoutes itself rather
+// than one blanket requireModule here (see routes/dashboard.js).
+app.use('/api/:slug/dashboard', resolveTenant, dashboardRoutes);
 app.use('/api/:slug/projects', resolveTenant, requireModule('projects'), projectsRoutes);
 app.use('/api/:slug/bugs', resolveTenant, requireModule('bugs'), bugsRoutes);
 app.use('/api/:slug/sprints', resolveTenant, requireModule('sprints'), sprintsRoutes);
