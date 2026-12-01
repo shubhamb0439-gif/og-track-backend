@@ -1523,7 +1523,18 @@ async function recreateOnBigCommerceAndNotify(db, orderId) {
   return { pushed: true, bigcommerceOrderId: pushResult.bigcommerceOrderId, emailed: true };
 }
 
+// Every "already linked" check below excludes THIS SAME payment's own row —
+// confirmed live 2026-12-01 that without this exclusion, a payment that was
+// already correctly matched on an earlier sync would see its OWN prior link
+// as "this order is taken by someone else" on its next re-sync (daily
+// scheduler, a manual backfill, a resent webhook), return null, and have
+// that null WRITTEN OVER its own previously-correct order_id by
+// syncRazorpayPayment's update() call — silently erasing a good match every
+// time the payment was re-synced. This is why matches kept not "sticking":
+// each one only survived until the next re-sync cycle touched it.
 async function matchRazorpayPaymentToOrder(db, entity) {
+  const notLinkedToThisPayment = (q) => q.whereNot({ razorpay_payment_id: entity.id });
+
   // Primary match: the BigCommerce-Razorpay checkout integration stamps the
   // real BigCommerce order id straight onto the payment's own notes
   // (notes.bigc_order_id) — an exact key, confirmed live to be present on
@@ -1536,7 +1547,7 @@ async function matchRazorpayPaymentToOrder(db, entity) {
   if (bigcOrderId) {
     const order = await db('sitara_orders').where({ bigcommerce_order_id: String(bigcOrderId) }).first();
     if (order) {
-      const alreadyLinked = await db('sitara_razorpay_payments').where({ order_id: order.id }).first();
+      const alreadyLinked = await notLinkedToThisPayment(db('sitara_razorpay_payments').where({ order_id: order.id })).first();
       if (!alreadyLinked) return order.id;
     }
   }
@@ -1549,7 +1560,7 @@ async function matchRazorpayPaymentToOrder(db, entity) {
   if (shopifyOrderId) {
     const order = await db('sitara_orders').where({ shopify_order_id: String(shopifyOrderId) }).first();
     if (order) {
-      const alreadyLinked = await db('sitara_razorpay_payments').where({ order_id: order.id }).first();
+      const alreadyLinked = await notLinkedToThisPayment(db('sitara_razorpay_payments').where({ order_id: order.id })).first();
       if (!alreadyLinked) return order.id;
     }
   }
@@ -1564,7 +1575,7 @@ async function matchRazorpayPaymentToOrder(db, entity) {
     const candidateOrders = await db('sitara_orders').where({ customer_id: customer.id });
     for (const order of candidateOrders) {
       if (Math.abs(Number(order.total) - amountRupees) > 1) continue;
-      const alreadyLinked = await db('sitara_razorpay_payments').where({ order_id: order.id }).first();
+      const alreadyLinked = await notLinkedToThisPayment(db('sitara_razorpay_payments').where({ order_id: order.id })).first();
       if (!alreadyLinked) return order.id;
     }
   }
@@ -1589,7 +1600,7 @@ async function matchRazorpayPaymentToOrder(db, entity) {
     .andWhere('created_at', '<=', windowEnd);
   const unlinkedNearbyOrders = [];
   for (const order of nearbyOrders) {
-    const alreadyLinked = await db('sitara_razorpay_payments').where({ order_id: order.id }).first();
+    const alreadyLinked = await notLinkedToThisPayment(db('sitara_razorpay_payments').where({ order_id: order.id })).first();
     if (!alreadyLinked) unlinkedNearbyOrders.push(order);
   }
   if (unlinkedNearbyOrders.length === 1) return unlinkedNearbyOrders[0].id;
@@ -1649,6 +1660,12 @@ const LATE_BIGCOMMERCE_WEBHOOK_RETRY_DELAYS_MS = [15_000, 20_000, 30_000]; // cu
 async function syncRazorpayPayment(db, io, companySlug, entity) {
   const existing = await db('sitara_razorpay_payments').where({ razorpay_payment_id: entity.id }).first();
   let orderId = await matchRazorpayPaymentToOrder(db, entity);
+  // Defensive net on top of the self-exclusion fix above: a re-sync must
+  // never regress an already-established link back to null. Once a payment
+  // is genuinely matched, keep that match unless a DIFFERENT real order is
+  // found — never silently clear it just because one re-match attempt
+  // didn't recompute it.
+  if (!orderId && existing?.order_id) orderId = existing.order_id;
   // Real money captured, no matching order anywhere, but the payment's own
   // notes gives us a cart to recover from — the actual "BigCommerce deleted
   // the order" case this whole function exists to catch.
