@@ -774,7 +774,10 @@ router.post('/items/:id/receive-from-customer', async (req, res) => {
     await recomputeItemStock(req.db, req.params.id);
     const saved = await req.db('inv_items').where({ id: req.params.id }).first();
     req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
-    res.json({ returnId, lotId, item: mapItem(saved) });
+    // Unit cost as actually stored on the new lot (same value GET /returns shows).
+    const savedLot = await req.db('inv_stock_lots').where({ id: lotId }).select('unit_cost').first();
+    const savedUnitCost = savedLot && savedLot.unit_cost != null ? Number(savedLot.unit_cost) : null;
+    res.json({ returnId, lotId, unitCost: savedUnitCost, item: mapItem(saved) });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
@@ -843,6 +846,11 @@ router.post('/items/receive-from-customer-batch', async (req, res) => {
       req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
       results.push({ returnId, lotId, itemId: line.itemId, item: mapItem(saved) });
     }
+    // Unit cost as actually stored on each new lot (same value GET /returns
+    // shows) — one query for the whole batch.
+    const batchLots = await req.db('inv_stock_lots').whereIn('id', results.map(r => r.lotId)).select('id', 'unit_cost');
+    const costByLot = new Map(batchLots.map(l => [l.id, l.unit_cost != null ? Number(l.unit_cost) : null]));
+    for (const r of results) r.unitCost = costByLot.has(r.lotId) ? costByLot.get(r.lotId) : null;
     res.json({ batchId, results });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -861,15 +869,32 @@ router.get('/returns', async (req, res) => {
     const itemIds = [...new Set(rows.map(r => r.item_id))];
     const items = itemIds.length ? await req.db('inv_items').whereIn('id', itemIds) : [];
     const itemById = new Map(items.map(i => [i.id, i]));
-    res.json(rows.map(r => ({
-      id: r.id, batchId: r.batch_id, itemId: r.item_id, itemName: itemById.get(r.item_id)?.name || null,
-      itemCode: itemById.get(r.item_id)?.item_code || null,
-      quantity: Number(r.quantity), returnDate: r.return_date, details: r.details,
-      customerId: r.customer_id, customerName: r.customer_name,
-      vendorId: r.vendor_id, vendorName: r.vendor_name,
-      invoiceNumber: r.invoice_number || null,
-      createdBy: r.created_by, createdAt: r.created_at,
-    })));
+    // Unit cost of each Inward = its stock lot's unit_cost, loaded for all
+    // rows at once (chunked to stay under SQL Server's 2100-parameter limit).
+    // inv_stock_lots has no currency column — lot costs are always stored in
+    // the base currency — so currency is BASE_CURRENCY.
+    const lotIds = [...new Set(rows.map(r => r.lot_id).filter(Boolean))];
+    const lotById = new Map();
+    for (let i = 0; i < lotIds.length; i += 1000) {
+      const lots = await req.db('inv_stock_lots').whereIn('id', lotIds.slice(i, i + 1000)).select('id', 'unit_cost');
+      for (const l of lots) lotById.set(l.id, l);
+    }
+    res.json(rows.map(r => {
+      const lot = r.lot_id ? lotById.get(r.lot_id) : null;
+      const unitCost = lot && lot.unit_cost != null ? Number(lot.unit_cost) : null;
+      return {
+        id: r.id, batchId: r.batch_id, itemId: r.item_id, itemName: itemById.get(r.item_id)?.name || null,
+        itemCode: itemById.get(r.item_id)?.item_code || null,
+        quantity: Number(r.quantity), returnDate: r.return_date, details: r.details,
+        customerId: r.customer_id, customerName: r.customer_name,
+        vendorId: r.vendor_id, vendorName: r.vendor_name,
+        invoiceNumber: r.invoice_number || null,
+        createdBy: r.created_by, createdAt: r.created_at,
+        unitCost,
+        totalCost: unitCost != null ? Math.round(Number(r.quantity) * unitCost * 100) / 100 : null,
+        currency: BASE_CURRENCY,
+      };
+    }));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
