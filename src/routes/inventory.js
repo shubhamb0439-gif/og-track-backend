@@ -1740,8 +1740,8 @@ router.patch('/purchases/:id', async (req, res) => {
     if (b.expectedDate !== undefined) updates.expected_date = b.expectedDate;
     if (b.invoiceNumber !== undefined) updates.invoice_number = b.invoiceNumber;
     if (b.currency !== undefined) updates.currency = b.currency;
-    // Manual override — /receive and /receive-lines already auto-stamp this to
-    // "now" when a purchase is marked received, but the Edit Purchase modal
+    // Manual override — /receive and /receive-lines stamp this (with their
+    // receivedDate, or today) when a purchase is marked received, but the Edit Purchase modal
     // needs to let someone correct it to the real delivery date after the fact.
     if (b.receivedDate !== undefined) updates.received_date = b.receivedDate;
     await req.db('inv_purchases').where({ id: req.params.id }).update(updates);
@@ -1752,6 +1752,35 @@ router.patch('/purchases/:id', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Optional "receivedDate" (YYYY-MM-DD) for /receive and /receive-lines.
+// Returns { date: 'YYYY-MM-DD' | null } or { error }. null = not sent (callers
+// fall back to today, as before). The string is passed as-is to the DATE
+// columns — never through a JS Date — so there's no timezone shift
+// (20/05/2025 always stays 20/05/2025).
+function toDateOnlyString(v) {
+  if (!v) return null;
+  if (v instanceof Date) return isNaN(v.getTime()) ? null : v.toISOString().slice(0, 10); // DATE columns come back as UTC midnight
+  const s = String(v).slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+}
+function parseReceivedDate(value, purchase) {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return { date: null };
+  const s = typeof value === 'string' ? value.trim() : '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  const d = m && new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (!m || d.getUTCFullYear() !== Number(m[1]) || d.getUTCMonth() !== Number(m[2]) - 1 || d.getUTCDate() !== Number(m[3])) {
+    return { error: 'Receive date must be a valid date in YYYY-MM-DD format.' };
+  }
+  const orderDate = toDateOnlyString(purchase.order_date);
+  if (orderDate && s < orderDate) {
+    return { error: `Receive date (${s}) cannot be before the purchase's order date (${orderDate}).` };
+  }
+  // Up to 1 day ahead of today (UTC) is allowed for timezone differences.
+  const latest = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  if (s > latest) return { error: `Receive date (${s}) cannot be in the future.` };
+  return { date: s };
+}
+
 router.post('/purchases/:id/receive', async (req, res) => {
   try {
     const { invoiceNumber, lotRefs } = req.body;
@@ -1759,6 +1788,9 @@ router.post('/purchases/:id/receive', async (req, res) => {
     if (!purchase) return res.status(404).json({ error: 'Purchase not found' });
     if (purchase.status === 'received') return res.status(400).json({ error: 'Already received.' });
     if (purchase.status === 'cancelled') return res.status(400).json({ error: 'Purchase was cancelled.' });
+    const parsedDate = parseReceivedDate(req.body.receivedDate, purchase);
+    if (parsedDate.error) return res.status(400).json({ error: parsedDate.error, code: 'INVALID_RECEIVED_DATE' });
+    const receivedDate = parsedDate.date; // 'YYYY-MM-DD' or null (= today)
 
     // Real currency conversion, fetched ONCE here (an external API call has
     // no business running inside the DB transaction below), using the rate
@@ -1797,7 +1829,7 @@ router.post('/purchases/:id/receive', async (req, res) => {
             lotRef: (lotRefs && lotRefs[line.id]) || `${purchase.po_number}-${line.id.slice(-6)}`,
             vendorId: purchase.vendor_id, purchaseItemId: line.id,
             quantity: outstanding, unitCost: landedUnitCost,
-            receivedDate: new Date(), source: 'purchase',
+            receivedDate: receivedDate || new Date(), source: 'purchase',
             invoiceNumber: typeof invoiceNumber === 'string' ? invoiceNumber.trim() : null,
           });
           await createSerialUnitsForLot(trx, { itemId: line.item_id, lotId, purchaseItemId: line.id, quantity: outstanding });
@@ -1807,8 +1839,11 @@ router.post('/purchases/:id/receive', async (req, res) => {
       for (const itemId of touchedItemIds) {
         await recomputeItemStock(trx, itemId);
       }
+      // received_date: the sent receivedDate; else keep one already saved
+      // (e.g. via PATCH /purchases/:id); else today.
       await trx('inv_purchases').where({ id: req.params.id }).update({
-        status: 'received', received_date: new Date(), updated_at: new Date(),
+        status: 'received', updated_at: new Date(),
+        ...(receivedDate ? { received_date: receivedDate } : purchase.received_date ? {} : { received_date: new Date() }),
         ...(invoiceNumber !== undefined ? { invoice_number: invoiceNumber } : {}),
       });
     });
@@ -1829,7 +1864,10 @@ router.post('/purchases/:id/receive', async (req, res) => {
 // /receive endpoint (which always force-completes every outstanding line),
 // this only advances each line to the quantityReceived the caller specifies,
 // and only creates a lot for the newly-received delta on that line.
-// Body: { lines: [{ purchaseItemId, quantityReceived, previousQuantityReceived? }], invoiceNumber? }
+// Body: { lines: [{ purchaseItemId, quantityReceived, previousQuantityReceived? }], invoiceNumber?, receivedDate? }
+// receivedDate ('YYYY-MM-DD', optional, defaults to today) is the date stamped
+// on every lot this call creates and, if the purchase becomes fully
+// received, on the purchase itself.
 // invoiceNumber is required whenever at least one line's received quantity
 // goes UP (a new delivery) and is stamped on every lot this call creates —
 // so each partial receipt keeps its own invoice. Pure reductions/no-ops
@@ -1842,6 +1880,9 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
     const purchase = await req.db('inv_purchases').where({ id: req.params.id }).first();
     if (!purchase) return res.status(404).json({ error: 'Purchase not found' });
     if (purchase.status === 'cancelled') return res.status(400).json({ error: 'Purchase was cancelled.' });
+    const parsedDate = parseReceivedDate(req.body.receivedDate, purchase);
+    if (parsedDate.error) return res.status(400).json({ error: parsedDate.error, code: 'INVALID_RECEIVED_DATE' });
+    const receivedDate = parsedDate.date; // 'YYYY-MM-DD' or null (= today)
 
     // Same real conversion as /receive above — fetched once, before the
     // transaction, using the rate as of the PO's order_date.
@@ -1902,7 +1943,7 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
             lotRef: `${purchase.po_number || purchase.id}-${line.id.slice(-6)}`,
             vendorId: purchase.vendor_id, purchaseItemId: line.id,
             quantity: delta, unitCost: landedUnitCost,
-            receivedDate: new Date(), source: 'purchase',
+            receivedDate: receivedDate || new Date(), source: 'purchase',
             invoiceNumber,
           });
           await createSerialUnitsForLot(trx, { itemId: line.item_id, lotId, purchaseItemId: line.id, quantity: delta });
@@ -1937,7 +1978,11 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
       const newStatus = totalReceived <= 0 ? 'pending' : (totalReceived >= totalOrdered ? 'received' : 'partial');
       await trx('inv_purchases').where({ id: req.params.id }).update({
         status: newStatus, updated_at: new Date(),
-        ...(newStatus === 'received' ? { received_date: new Date() } : {}),
+        // On becoming received: the sent receivedDate; else keep one already
+        // saved (e.g. via PATCH /purchases/:id); else today.
+        ...(newStatus === 'received'
+          ? (receivedDate ? { received_date: receivedDate } : purchase.received_date ? {} : { received_date: new Date() })
+          : {}),
       });
     });
 
