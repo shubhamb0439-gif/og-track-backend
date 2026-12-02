@@ -1145,21 +1145,26 @@ router.get('/shopify/backfill/status', (req, res) => {
 const mapRazorpayPayment = (r) => r && ({
   id: r.id, razorpayPaymentId: r.razorpay_payment_id, amount: Number(r.amount),
   status: r.status, orderId: r.order_id, capturedAt: r.captured_at, createdAt: r.created_at,
+  method: r.method ?? null, isInternational: r.is_international == null ? null : !!r.is_international,
 });
 
 // Shared by GET /orders, GET /orders/:id, and GET /orders/export so every
 // order view shows the same Razorpay payment id(s) linked to it — one place
 // to keep them in sync instead of separate copies drifting apart. An order
 // can (rarely) have more than one matched payment — joined and
-// comma-separated so nothing is silently dropped.
+// comma-separated so nothing is silently dropped. isInternational is true if
+// ANY linked payment on that order is flagged international.
 async function razorpayIdsByOrderId(db, orderIds) {
   const map = new Map();
   if (!orderIds.length) return map;
-  const rows = await db('sitara_razorpay_payments').whereIn('order_id', orderIds).select('order_id', 'razorpay_payment_id');
+  const rows = await db('sitara_razorpay_payments').whereIn('order_id', orderIds)
+    .select('order_id', 'razorpay_payment_id', 'is_international');
   for (const p of rows) {
     if (!p.razorpay_payment_id) continue;
     const existing = map.get(p.order_id);
-    map.set(p.order_id, existing ? `${existing}, ${p.razorpay_payment_id}` : p.razorpay_payment_id);
+    const razorpayId = existing ? `${existing.razorpayId}, ${p.razorpay_payment_id}` : p.razorpay_payment_id;
+    const isInternational = (existing && existing.isInternational) || !!p.is_international;
+    map.set(p.order_id, { razorpayId, isInternational });
   }
   return map;
 }
@@ -1550,6 +1555,18 @@ async function recreateOnBigCommerceAndNotify(db, orderId) {
 // time the payment was re-synced. This is why matches kept not "sticking":
 // each one only survived until the next re-sync cycle touched it.
 async function matchRazorpayPaymentToOrder(db, entity) {
+  // Confirmed live 2026-12-02: a FAILED payment represents no real money,
+  // but nothing here ever excluded one from being matched — the
+  // customer+amount fallback in particular has no time constraint at all,
+  // so a failed attempt from weeks earlier could (and did, 45 real cases
+  // found) get linked to a brand-new real order just because the same
+  // customer later paid the same amount successfully. Worse, once linked,
+  // it blocked the REAL captured payment for that order from ever matching
+  // (the "already linked" check doesn't care which payment got there
+  // first). A failed payment should never represent "this order's payment"
+  // at all — bail out before even trying.
+  if (entity.status === 'failed') return null;
+
   const notLinkedToThisPayment = (q) => q.whereNot({ razorpay_payment_id: entity.id });
 
   // Primary match: the BigCommerce-Razorpay checkout integration stamps the
@@ -1674,6 +1691,20 @@ async function reconcileIncompleteOrder(db, io, companySlug, orderId) {
 // result as before, just no longer racing a webhook that's already in flight.
 const LATE_BIGCOMMERCE_WEBHOOK_RETRY_DELAYS_MS = [15_000, 20_000, 30_000]; // cumulative 15s / 35s / 65s
 
+// Razorpay only flags international/domestic on the CARD sub-object
+// (card.international) — confirmed against Razorpay's own documented payment
+// entity shape, not yet live-verified against a real international-card
+// payment on this account (no Razorpay API key available in this dev
+// environment to check). UPI/netbanking/wallet have no such concept at all
+// (UPI is domestic-only by NPCI design) — those are treated as `false`
+// (local), not null/unknown, so the filter below has a clean yes/no to work
+// with rather than a third "unknown" state for the common case.
+function extractPaymentMethodInfo(entity) {
+  const method = entity.method || null;
+  const isInternational = method === 'card' ? !!entity.card?.international : false;
+  return { method, isInternational };
+}
+
 async function syncRazorpayPayment(db, io, companySlug, entity) {
   const existing = await db('sitara_razorpay_payments').where({ razorpay_payment_id: entity.id }).first();
   let orderId = await matchRazorpayPaymentToOrder(db, entity);
@@ -1694,11 +1725,14 @@ async function syncRazorpayPayment(db, io, companySlug, entity) {
     }
     if (!orderId) orderId = await recoverOrderFromCart(db, entity);
   }
+  const { method, isInternational } = extractPaymentMethodInfo(entity);
   const row = {
     amount: Number(entity.amount || 0) / 100,
     status: entity.status,
     order_id: orderId,
     captured_at: entity.created_at ? new Date(entity.created_at * 1000) : new Date(),
+    method,
+    is_international: isInternational,
   };
   if (existing) {
     await db('sitara_razorpay_payments').where({ id: existing.id }).update(row);
@@ -1893,7 +1927,19 @@ function applyOrderFilters(req, q) {
   if (req.query.source) q = q.where({ 'sitara_orders.source': req.query.source });
   if (req.query.search) {
     const s = `%${req.query.search}%`;
-    q = q.where((qb) => qb.where('sitara_orders.order_number', 'like', s).orWhere('sitara_customers.name', 'like', s));
+    // Also matches a Razorpay payment id linked to the order (e.g. pasting
+    // "pay_U65KXvx1qEu4mx" from Razorpay's own dashboard should find the
+    // order it belongs to) — a subquery against sitara_razorpay_payments
+    // since that table isn't joined into ordersQuery() itself.
+    q = q.where((qb) => {
+      qb.where('sitara_orders.order_number', 'like', s)
+        .orWhere('sitara_customers.name', 'like', s)
+        .orWhereExists(function () {
+          this.select(req.db.raw(1)).from('sitara_razorpay_payments')
+            .whereRaw('sitara_razorpay_payments.order_id = sitara_orders.id')
+            .andWhere('sitara_razorpay_payments.razorpay_payment_id', 'like', s);
+        });
+    });
   }
   // Real gap confirmed live: AIDA had no way to answer "how many orders
   // came in today" at all — neither this endpoint nor sitara_get_dashboard
@@ -1928,7 +1974,16 @@ router.get('/orders', async (req, res) => {
     const q = applyOrderFilters(req, ordersQuery(req.db));
     const rows = await q.orderBy('sitara_orders.created_at', 'desc');
     const razorpayIdByOrder = await razorpayIdsByOrderId(req.db, rows.map((r) => r.id));
-    const mapped = rows.map((r) => ({ ...mapOrder(r), razorpayId: razorpayIdByOrder.get(r.id) || null }));
+    let mapped = rows.map((r) => {
+      const rzp = razorpayIdByOrder.get(r.id);
+      return { ...mapOrder(r), razorpayId: rzp?.razorpayId || null, isInternationalPayment: rzp?.isInternational || false };
+    });
+    // international=true/false filters to only international (or only
+    // local) payments — applied here, not in applyOrderFilters, since
+    // international-ness lives on the linked razorpay payment, not on
+    // sitara_orders itself.
+    if (req.query.international === 'true') mapped = mapped.filter((o) => o.isInternationalPayment);
+    else if (req.query.international === 'false') mapped = mapped.filter((o) => !o.isInternationalPayment);
     // Stale orders float to the top (oldest-unchanged first) so the ones
     // needing attention are never buried under recent activity; everything
     // else keeps the recency order the query already produced.
@@ -1976,7 +2031,9 @@ router.get('/orders/export', async (req, res) => {
       const address = [mapped.customerAddressLine1, mapped.customerAddressLine2, mapped.customerCity,
         mapped.customerState, mapped.customerPostalCode, mapped.customerCountry].filter(Boolean).join(', ');
       const orderItems = itemsByOrder.get(o.id) || [];
-      const razorpayId = razorpayIdByOrder.get(o.id) || '';
+      const rzp = razorpayIdByOrder.get(o.id);
+      const razorpayId = rzp?.razorpayId || '';
+      const international = rzp?.isInternational ? 'Yes' : 'No';
       // An order with zero line items still gets one row — real data
       // (e.g. an order synced before items were ever recorded) shouldn't
       // just vanish from the export.
@@ -1989,7 +2046,7 @@ router.get('/orders/export', async (req, res) => {
           product: it ? it.product_name : '', quantity: it ? Number(it.quantity) : '',
           unitPrice: it ? Number(it.unit_price || 0) : '', lineTotal: it ? Number(it.line_total || 0) : '',
           orderStatus: mapped.status, orderTotal: mapped.total, channel: mapped.source,
-          razorpayId,
+          razorpayId, international,
         });
       }
     }
@@ -2000,9 +2057,9 @@ router.get('/orders/export', async (req, res) => {
 
     if (format === 'csv') {
       const cols = ['orderDate', 'orderNumber', 'customerName', 'customerEmail', 'customerPhone', 'address',
-        'product', 'quantity', 'unitPrice', 'lineTotal', 'orderStatus', 'orderTotal', 'channel', 'razorpayId'];
+        'product', 'quantity', 'unitPrice', 'lineTotal', 'orderStatus', 'orderTotal', 'channel', 'razorpayId', 'international'];
       const headerLabels = ['Order Date', 'Order Number', 'Customer Name', 'Email', 'Phone', 'Address',
-        'Product', 'Quantity', 'Unit Price', 'Line Total', 'Order Status', 'Order Total', 'Channel', 'Razorpay ID'];
+        'Product', 'Quantity', 'Unit Price', 'Line Total', 'Order Status', 'Order Total', 'Channel', 'Razorpay ID', 'International'];
       const lines = [headerLabels.join(',')];
       for (const r of rows) lines.push(cols.map((c) => csvCell(r[c])).join(','));
       res.setHeader('Content-Type', 'text/csv');
@@ -2027,11 +2084,12 @@ router.get('/orders/export', async (req, res) => {
       { header: 'Order Total', key: 'orderTotal', width: 12 },
       { header: 'Channel', key: 'channel', width: 16 },
       { header: 'Razorpay ID', key: 'razorpayId', width: 24 },
+      { header: 'International', key: 'international', width: 14 },
     ];
     sheet.getRow(1).font = { bold: true };
     sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCE6F1' } };
     rows.forEach((r) => sheet.addRow(r));
-    sheet.autoFilter = { from: 'A1', to: 'N1' };
+    sheet.autoFilter = { from: 'A1', to: 'O1' };
     const buffer = await workbook.xlsx.writeBuffer();
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filenameBase}.xlsx"`);
@@ -2045,7 +2103,11 @@ router.get('/orders/:id', async (req, res) => {
     if (!order) return res.status(404).json({ error: 'Order not found' });
     const items = await req.db('sitara_order_items').where({ order_id: req.params.id });
     const razorpayIdByOrder = await razorpayIdsByOrderId(req.db, [order.id]);
-    res.json({ ...mapOrder(order), razorpayId: razorpayIdByOrder.get(order.id) || null, items: items.map(mapOrderItem) });
+    const rzp = razorpayIdByOrder.get(order.id);
+    res.json({
+      ...mapOrder(order), razorpayId: rzp?.razorpayId || null, isInternationalPayment: rzp?.isInternational || false,
+      items: items.map(mapOrderItem),
+    });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

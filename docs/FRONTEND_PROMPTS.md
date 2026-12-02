@@ -3927,3 +3927,42 @@ look, not necessarily wrong.
 shows its payment id and date together; confirm an order with no payment yet shows "—" rather than
 blank/undefined; cross-check one real ID against Razorpay's own dashboard to confirm it's the exact
 same payment.
+
+## 69. Sitara Orders — show whether a payment was international, and a filter for it
+
+**Status: backend built and tested (79/80 tests pass, 1 pre-existing skip). New SQL patch
+(`sql/patch_sitara_razorpay_payments_method_international.sql`) adds two nullable columns —
+needs to be run once before this is populated with real data.**
+
+**Real limitation worth knowing before building the UI**: Razorpay only flags international vs.
+domestic for **card** payments (`card.international`) — UPI, netbanking and wallet have no such
+concept at all (UPI is domestic-only by design), so those are always treated as "Local," not
+"Unknown." In practice this means the badge/filter will mostly matter for the card-paid minority of
+orders — most of this store's traffic is UPI, so don't expect it to show "International" often.
+
+```
+GET /api/:slug/sitara/orders
+GET /api/:slug/sitara/orders/:id
+GET /api/:slug/sitara/orders/export
+  -> each order gains: isInternationalPayment: boolean   // true only for a card payment Razorpay
+                                                          // itself flagged as international
+GET /api/:slug/sitara/orders?international=true    // only international-payment orders
+GET /api/:slug/sitara/orders?international=false   // only local-payment orders (default/most orders)
+```
+
+**Where to show it:** a small "International" badge/tag next to (or inside the same dropdown/detail
+area as) the Razorpay Payment ID from #68 above — e.g. a small flag or globe icon with "International
+Payment" text, shown only when `isInternationalPayment` is true (don't show a "Local" badge on every
+other order, that would be visual noise for the common case). Add an "International only" toggle/
+filter to the same filter bar the Orders page already has (Status/Source/Dates/Products), wired to
+the new `?international=true` query param.
+
+**One real backend step needed once, after this is deployed**: run `POST
+/api/:slug/sitara/razorpay/backfill` once — this re-fetches every Razorpay payment ever (not just
+recent ones) and fills in the new method/international columns retroactively, so older orders show
+the correct badge too, not just ones captured after this shipped. The regular 10-minute scheduler
+only covers the trailing 45 days on its own.
+
+**Verification:** find (or wait for) a real order paid by an international card, confirm the badge
+shows and `?international=true` includes it; confirm a UPI-paid order never shows the badge and is
+excluded by `?international=true`; confirm `?international=false` returns the bulk of normal orders.
