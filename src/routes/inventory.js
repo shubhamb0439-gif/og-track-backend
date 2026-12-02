@@ -175,21 +175,29 @@ const QTY_EPSILON = 1e-6;
 // the purchase that created it was since deleted) rather than silently
 // under-restoring stock — mirrors the safety check DELETE /purchases/:id
 // already uses for exactly this kind of "can we cleanly undo this" question.
+// Adds one issue's consumed quantity back onto the exact lot(s) it drew from
+// and removes its inv_stock_issue_lots rows (the issue row itself is left
+// alone). Must run inside the caller's transaction. Shared by reverseIssues
+// (delete) and PATCH /issues/:id (quantity edit = reverse, then re-issue).
+async function restoreIssueLots(trx, issue, action = 'delete') {
+  const issueLots = await trx('inv_stock_issue_lots').where({ issue_id: issue.id });
+  for (const il of issueLots) {
+    const lot = await trx('inv_stock_lots').where({ id: il.lot_id }).first();
+    if (!lot) {
+      throw Object.assign(new Error(`Cannot ${action} this transaction — one of the stock lots it drew from no longer exists.`), { httpStatus: 400 });
+    }
+    await trx('inv_stock_lots').where({ id: il.lot_id }).update({
+      quantity_remaining: Number(lot.quantity_remaining) + Number(il.quantity),
+    });
+  }
+  await trx('inv_stock_issue_lots').where({ issue_id: issue.id }).delete();
+}
+
 async function reverseIssues(db, issues) {
   const touchedItemIds = new Set();
   await db.transaction(async (trx) => {
     for (const issue of issues) {
-      const issueLots = await trx('inv_stock_issue_lots').where({ issue_id: issue.id });
-      for (const il of issueLots) {
-        const lot = await trx('inv_stock_lots').where({ id: il.lot_id }).first();
-        if (!lot) {
-          throw new Error('Cannot delete this transaction — one of the stock lots it drew from no longer exists.');
-        }
-        await trx('inv_stock_lots').where({ id: il.lot_id }).update({
-          quantity_remaining: Number(lot.quantity_remaining) + Number(il.quantity),
-        });
-      }
-      await trx('inv_stock_issue_lots').where({ issue_id: issue.id }).delete();
+      await restoreIssueLots(trx, issue);
       await trx('inv_stock_issues').where({ id: issue.id }).delete();
       touchedItemIds.add(issue.item_id);
     }
@@ -653,16 +661,39 @@ router.get('/issues', async (req, res) => {
     const itemIds = [...new Set(rows.map(r => r.item_id))];
     const items = itemIds.length ? await req.db('inv_items').whereIn('id', itemIds) : [];
     const itemById = new Map(items.map(i => [i.id, i]));
-    res.json(rows.map(r => ({
-      id: r.id, batchId: r.batch_id, itemId: r.item_id, itemName: itemById.get(r.item_id)?.name || null,
-      itemCode: itemById.get(r.item_id)?.item_code || null,
-      quantity: Number(r.quantity), issueDate: r.issue_date, details: r.details,
-      customerId: r.customer_id, customerName: r.customer_name,
-      invoiceNumber: r.invoice_number || null,
-      createdBy: r.created_by, createdAt: r.created_at,
-    })));
+    res.json(rows.map(r => mapIssueRow(r, itemById.get(r.item_id))));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
+
+// One Outward row as GET /issues and PATCH /issues/:id return it.
+function mapIssueRow(r, item) {
+  return {
+    id: r.id, batchId: r.batch_id, itemId: r.item_id, itemName: item?.name || null,
+    itemCode: item?.item_code || null,
+    quantity: Number(r.quantity), issueDate: r.issue_date, details: r.details,
+    customerId: r.customer_id, customerName: r.customer_name,
+    invoiceNumber: r.invoice_number || null,
+    createdBy: r.created_by, createdAt: r.created_at,
+  };
+}
+
+// One Inward row as GET /returns and PATCH /returns/:id return it. `lot` is
+// its stock lot (for unitCost); lot costs are stored in the base currency.
+function mapReturnRow(r, item, lot) {
+  const unitCost = lot && lot.unit_cost != null ? Number(lot.unit_cost) : null;
+  return {
+    id: r.id, batchId: r.batch_id, itemId: r.item_id, itemName: item?.name || null,
+    itemCode: item?.item_code || null,
+    quantity: Number(r.quantity), returnDate: r.return_date, details: r.details,
+    customerId: r.customer_id, customerName: r.customer_name,
+    vendorId: r.vendor_id, vendorName: r.vendor_name,
+    invoiceNumber: r.invoice_number || null,
+    createdBy: r.created_by, createdAt: r.created_at,
+    unitCost,
+    totalCost: unitCost != null ? Math.round(Number(r.quantity) * unitCost * 100) / 100 : null,
+    currency: BASE_CURRENCY,
+  };
+}
 
 // Outward, multi-item: one customer, one submission, several items in one
 // go — each line still consumes stock independently (FIFO against that
@@ -774,7 +805,10 @@ router.post('/items/:id/receive-from-customer', async (req, res) => {
     await recomputeItemStock(req.db, req.params.id);
     const saved = await req.db('inv_items').where({ id: req.params.id }).first();
     req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
-    res.json({ returnId, lotId, item: mapItem(saved) });
+    // Unit cost as actually stored on the new lot (same value GET /returns shows).
+    const savedLot = await req.db('inv_stock_lots').where({ id: lotId }).select('unit_cost').first();
+    const savedUnitCost = savedLot && savedLot.unit_cost != null ? Number(savedLot.unit_cost) : null;
+    res.json({ returnId, lotId, unitCost: savedUnitCost, item: mapItem(saved) });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
@@ -843,6 +877,11 @@ router.post('/items/receive-from-customer-batch', async (req, res) => {
       req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
       results.push({ returnId, lotId, itemId: line.itemId, item: mapItem(saved) });
     }
+    // Unit cost as actually stored on each new lot (same value GET /returns
+    // shows) — one query for the whole batch.
+    const batchLots = await req.db('inv_stock_lots').whereIn('id', results.map(r => r.lotId)).select('id', 'unit_cost');
+    const costByLot = new Map(batchLots.map(l => [l.id, l.unit_cost != null ? Number(l.unit_cost) : null]));
+    for (const r of results) r.unitCost = costByLot.has(r.lotId) ? costByLot.get(r.lotId) : null;
     res.json({ batchId, results });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -861,15 +900,17 @@ router.get('/returns', async (req, res) => {
     const itemIds = [...new Set(rows.map(r => r.item_id))];
     const items = itemIds.length ? await req.db('inv_items').whereIn('id', itemIds) : [];
     const itemById = new Map(items.map(i => [i.id, i]));
-    res.json(rows.map(r => ({
-      id: r.id, batchId: r.batch_id, itemId: r.item_id, itemName: itemById.get(r.item_id)?.name || null,
-      itemCode: itemById.get(r.item_id)?.item_code || null,
-      quantity: Number(r.quantity), returnDate: r.return_date, details: r.details,
-      customerId: r.customer_id, customerName: r.customer_name,
-      vendorId: r.vendor_id, vendorName: r.vendor_name,
-      invoiceNumber: r.invoice_number || null,
-      createdBy: r.created_by, createdAt: r.created_at,
-    })));
+    // Unit cost of each Inward = its stock lot's unit_cost, loaded for all
+    // rows at once (chunked to stay under SQL Server's 2100-parameter limit).
+    // inv_stock_lots has no currency column — lot costs are always stored in
+    // the base currency — so currency is BASE_CURRENCY.
+    const lotIds = [...new Set(rows.map(r => r.lot_id).filter(Boolean))];
+    const lotById = new Map();
+    for (let i = 0; i < lotIds.length; i += 1000) {
+      const lots = await req.db('inv_stock_lots').whereIn('id', lotIds.slice(i, i + 1000)).select('id', 'unit_cost');
+      for (const l of lots) lotById.set(l.id, l);
+    }
+    res.json(rows.map(r => mapReturnRow(r, itemById.get(r.item_id), r.lot_id ? lotById.get(r.lot_id) : null)));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -937,6 +978,243 @@ router.delete('/returns/batch/:batchId', async (req, res) => {
     req.io.to(req.company.slug).emit('inv:return_deleted', { batchId: req.params.batchId });
     res.json({ success: true });
   } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// ── Edit Inward / Outward transactions ────────────────────────────────────────
+// PATCH /issues/:id (Outward) and PATCH /returns/:id (Inward). Only the fields
+// present in the body change; null / '' clears an optional field. The item
+// can't be changed. Anything touching stock runs in ONE transaction — on any
+// error nothing changes. Inventory has no audit table, so each edit (field,
+// old -> new, user) is written to the server log.
+
+const TXN_ITEM_CHANGE_MSG = 'To change the item, delete this entry and record a new one';
+const TXN_SERIAL_MSG = 'This item is serial-tracked, so its quantity can\'t be edited here (it would change which serial units are in stock). Delete this entry and record a new one instead. Date, customer, invoice number and details can still be edited.';
+const txnError = (message, code, httpStatus = 400) => Object.assign(new Error(message), { httpStatus, code });
+const fmtQty = (n) => Number(Number(n).toFixed(2));
+
+// Transaction date: valid YYYY-MM-DD, at most 1 day ahead (timezones).
+// Kept as the plain string for the DATE column — no timezone conversion.
+function parseTxnDate(value, field) {
+  const s = typeof value === 'string' ? value.trim() : '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  const d = m && new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (!m || d.getUTCFullYear() !== Number(m[1]) || d.getUTCMonth() !== Number(m[2]) - 1 || d.getUTCDate() !== Number(m[3])) {
+    return { error: `${field} must be a valid date in YYYY-MM-DD format.` };
+  }
+  const latest = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  if (s > latest) return { error: `${field} (${s}) cannot be in the future.` };
+  return { date: s };
+}
+
+// Validates the fields both edit routes share. Returns { updates, error }.
+async function validateTxnCommonFields(req, b, dateField, dateColumn) {
+  const updates = {};
+  if (b[dateField] !== undefined) {
+    const p = parseTxnDate(b[dateField], dateField);
+    if (p.error) return { error: p.error };
+    updates[dateColumn] = p.date;
+  }
+  if (b.customerId !== undefined) {
+    if (b.customerId) {
+      const customer = await req.db('customers').where({ id: b.customerId }).first();
+      if (!customer) return { error: 'Customer not found' };
+      updates.customer_id = b.customerId;
+      updates.customer_name = customer.name;
+    } else {
+      updates.customer_id = null;
+      updates.customer_name = null;
+    }
+  }
+  if (b.invoiceNumber !== undefined) {
+    const inv = b.invoiceNumber == null ? '' : String(b.invoiceNumber).trim();
+    if (inv.length > 100) return { error: 'Invoice number must be 100 characters or fewer.' };
+    updates.invoice_number = inv || null;
+  }
+  if (b.details !== undefined) {
+    const d = b.details == null ? '' : String(b.details).trim();
+    if (d.length > 500) return { error: 'Details must be 500 characters or fewer.' };
+    updates.details = d || null;
+  }
+  return { updates };
+}
+
+function logTxnEdit(req, kind, id, before, updates) {
+  const changes = Object.keys(updates)
+    .map((k) => {
+      const oldV = before[k] instanceof Date ? toDateOnlyString(before[k]) : before[k];
+      return { k, oldV: oldV ?? null, newV: updates[k] ?? null };
+    })
+    .filter((c) => String(c.oldV) !== String(c.newV))
+    .map((c) => `${c.k}: ${JSON.stringify(c.oldV)} -> ${JSON.stringify(c.newV)}`);
+  if (changes.length) {
+    console.info(`[inventory] ${kind} ${id} edited by user=${req.user?.userId || 'unknown'} company=${req.company?.slug} at ${new Date().toISOString()}: ${changes.join('; ')}`);
+  }
+}
+
+// PATCH /issues/:id — edit one Outward transaction line.
+// Body (all optional): { issueDate, customerId, invoiceNumber, details, quantity }
+router.patch('/issues/:id', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const issue = await req.db('inv_stock_issues').where({ id: req.params.id }).first();
+    if (!issue) return res.status(404).json({ error: 'Transaction not found' });
+    if (b.itemId !== undefined && b.itemId !== issue.item_id) {
+      return res.status(400).json({ error: TXN_ITEM_CHANGE_MSG, code: 'ITEM_CHANGE_NOT_ALLOWED' });
+    }
+    if (b.vendorId) return res.status(400).json({ error: 'Outward transactions don\'t have a vendor.' });
+
+    const { updates, error } = await validateTxnCommonFields(req, b, 'issueDate', 'issue_date');
+    if (error) return res.status(400).json({ error });
+
+    let newQty = null;
+    if (b.quantity !== undefined) {
+      const q = Number(b.quantity);
+      if (b.quantity === null || b.quantity === '' || !Number.isFinite(q) || q <= 0) {
+        return res.status(400).json({ error: 'quantity must be a positive number' });
+      }
+      if (Math.abs(q - Number(issue.quantity)) > QTY_EPSILON) newQty = q;
+    }
+    const item = await req.db('inv_items').where({ id: issue.item_id }).first();
+    if (newQty != null && item?.serial_tracked) {
+      return res.status(400).json({ error: TXN_SERIAL_MSG, code: 'SERIAL_TRACKED' });
+    }
+
+    try {
+      await req.db.transaction(async (trx) => {
+        if (newQty != null) {
+          // Same as delete: put the original quantity back on its lots...
+          await restoreIssueLots(trx, issue, 'edit');
+          // ...then the same FIFO consumption as create, for the new quantity.
+          const lots = await trx('inv_stock_lots').where({ item_id: issue.item_id }).andWhere('quantity_remaining', '>', 0);
+          const available = lots.reduce((s, l) => s + Number(l.quantity_remaining), 0);
+          if (available < newQty - QTY_EPSILON) {
+            throw txnError(`Only ${fmtQty(available)} in stock`, 'INSUFFICIENT_STOCK');
+          }
+          const consumed = await consumeStockFIFO(trx, issue.item_id, newQty);
+          for (const c of consumed) {
+            await trx('inv_stock_issue_lots').insert({
+              id: 'isl_' + Date.now() + Math.random().toString(36).slice(2, 6),
+              issue_id: issue.id, lot_id: c.lotId, quantity: c.quantityConsumed,
+            });
+          }
+          updates.quantity = newQty;
+        }
+        if (Object.keys(updates).length) await trx('inv_stock_issues').where({ id: issue.id }).update(updates);
+        if (newQty != null) await recomputeItemStock(trx, issue.item_id);
+      });
+    } catch (e) {
+      if (e.httpStatus) return res.status(e.httpStatus).json({ error: e.message, ...(e.code ? { code: e.code } : {}) });
+      throw e;
+    }
+
+    logTxnEdit(req, 'outward', issue.id, issue, updates);
+    const saved = await req.db('inv_stock_issues').where({ id: issue.id }).first();
+    const savedItem = await req.db('inv_items').where({ id: issue.item_id }).first();
+    const row = mapIssueRow(saved, savedItem);
+    req.io.to(req.company.slug).emit('inv:item_updated', mapItem(savedItem));
+    req.io.to(req.company.slug).emit('inv:issue_updated', row);
+    res.json(row);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// PATCH /returns/:id — edit one Inward transaction line.
+// Body (all optional): { returnDate, customerId, vendorId, invoiceNumber, details, quantity, unitCost }
+router.patch('/returns/:id', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const ret = await req.db('inv_stock_returns').where({ id: req.params.id }).first();
+    if (!ret) return res.status(404).json({ error: 'Transaction not found' });
+    if (b.itemId !== undefined && b.itemId !== ret.item_id) {
+      return res.status(400).json({ error: TXN_ITEM_CHANGE_MSG, code: 'ITEM_CHANGE_NOT_ALLOWED' });
+    }
+
+    const { updates, error } = await validateTxnCommonFields(req, b, 'returnDate', 'return_date');
+    if (error) return res.status(400).json({ error });
+    if (b.vendorId !== undefined) {
+      if (b.vendorId) {
+        const vendor = await req.db('inv_vendors').where({ id: b.vendorId }).first();
+        if (!vendor) return res.status(400).json({ error: 'Vendor not found' });
+        updates.vendor_id = b.vendorId;
+        updates.vendor_name = vendor.name;
+      } else {
+        updates.vendor_id = null;
+        updates.vendor_name = null;
+      }
+    }
+    const finalCustomer = 'customer_id' in updates ? updates.customer_id : ret.customer_id;
+    const finalVendor = 'vendor_id' in updates ? updates.vendor_id : ret.vendor_id;
+    if (!finalCustomer && !finalVendor) return res.status(400).json({ error: 'Select a customer or a vendor' });
+
+    let newQty = null;
+    if (b.quantity !== undefined) {
+      const q = Number(b.quantity);
+      if (b.quantity === null || b.quantity === '' || !Number.isFinite(q) || q <= 0) {
+        return res.status(400).json({ error: 'quantity must be a positive number' });
+      }
+      if (Math.abs(q - Number(ret.quantity)) > QTY_EPSILON) newQty = q;
+    }
+    let newUnitCost = null;
+    if (b.unitCost !== undefined) {
+      const c = Number(b.unitCost);
+      if (b.unitCost === null || b.unitCost === '' || !Number.isFinite(c) || c < 0) {
+        return res.status(400).json({ error: 'unitCost must be a number 0 or more' });
+      }
+      newUnitCost = c;
+    }
+    const item = await req.db('inv_items').where({ id: ret.item_id }).first();
+    if (newQty != null && item?.serial_tracked) {
+      return res.status(400).json({ error: TXN_SERIAL_MSG, code: 'SERIAL_TRACKED' });
+    }
+
+    let unitCostChange = null; // { old, new } for the edit log, once committed
+    try {
+      await req.db.transaction(async (trx) => {
+        const lot = ret.lot_id ? await trx('inv_stock_lots').where({ id: ret.lot_id }).first() : null;
+        const lotUpdates = {};
+        if (newQty != null || newUnitCost != null) {
+          if (!lot) throw txnError('Cannot edit the quantity or unit cost — this transaction\'s stock lot no longer exists.', 'LOT_MISSING');
+        }
+        if (newQty != null) {
+          const used = Number(lot.quantity_received) - Number(lot.quantity_remaining);
+          if (newQty < used - QTY_EPSILON) {
+            throw txnError(`${fmtQty(used)} of this stock has already been used, so the quantity can't be less than ${fmtQty(used)}`, 'QUANTITY_BELOW_USED');
+          }
+          lotUpdates.quantity_received = newQty;
+          lotUpdates.quantity_remaining = newQty - used;
+          updates.quantity = newQty;
+        }
+        if (newUnitCost != null && Math.abs(newUnitCost - Number(lot.unit_cost)) > QTY_EPSILON) {
+          lotUpdates.unit_cost = newUnitCost;
+        }
+        // Fields create copied onto the lot.
+        if (lot) {
+          if ('return_date' in updates) lotUpdates.received_date = updates.return_date;
+          if ('invoice_number' in updates) lotUpdates.invoice_number = updates.invoice_number;
+          if ('details' in updates) lotUpdates.notes = updates.details;
+        }
+        if (Object.keys(updates).length) await trx('inv_stock_returns').where({ id: ret.id }).update(updates);
+        if (Object.keys(lotUpdates).length) await trx('inv_stock_lots').where({ id: lot.id }).update(lotUpdates);
+        if ('quantity_received' in lotUpdates || 'unit_cost' in lotUpdates) {
+          await recomputeItemStock(trx, ret.item_id);
+        }
+        if ('unit_cost' in lotUpdates) unitCostChange = { old: Number(lot.unit_cost), new: lotUpdates.unit_cost };
+      });
+    } catch (e) {
+      if (e.httpStatus) return res.status(e.httpStatus).json({ error: e.message, ...(e.code ? { code: e.code } : {}) });
+      throw e;
+    }
+
+    logTxnEdit(req, 'inward', ret.id,
+      { ...ret, ...(unitCostChange ? { unit_cost: unitCostChange.old } : {}) },
+      { ...updates, ...(unitCostChange ? { unit_cost: unitCostChange.new } : {}) });
+    const saved = await req.db('inv_stock_returns').where({ id: ret.id }).first();
+    const savedItem = await req.db('inv_items').where({ id: ret.item_id }).first();
+    const savedLot = saved.lot_id ? await req.db('inv_stock_lots').where({ id: saved.lot_id }).first() : null;
+    const row = mapReturnRow(saved, savedItem, savedLot);
+    req.io.to(req.company.slug).emit('inv:item_updated', mapItem(savedItem));
+    req.io.to(req.company.slug).emit('inv:return_updated', row);
+    res.json(row);
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ── Purchases ─────────────────────────────────────────────────────────────────
