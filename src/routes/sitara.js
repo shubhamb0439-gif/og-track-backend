@@ -1147,6 +1147,23 @@ const mapRazorpayPayment = (r) => r && ({
   status: r.status, orderId: r.order_id, capturedAt: r.captured_at, createdAt: r.created_at,
 });
 
+// Shared by GET /orders, GET /orders/:id, and GET /orders/export so every
+// order view shows the same Razorpay payment id(s) linked to it — one place
+// to keep them in sync instead of separate copies drifting apart. An order
+// can (rarely) have more than one matched payment — joined and
+// comma-separated so nothing is silently dropped.
+async function razorpayIdsByOrderId(db, orderIds) {
+  const map = new Map();
+  if (!orderIds.length) return map;
+  const rows = await db('sitara_razorpay_payments').whereIn('order_id', orderIds).select('order_id', 'razorpay_payment_id');
+  for (const p of rows) {
+    if (!p.razorpay_payment_id) continue;
+    const existing = map.get(p.order_id);
+    map.set(p.order_id, existing ? `${existing}, ${p.razorpay_payment_id}` : p.razorpay_payment_id);
+  }
+  return map;
+}
+
 function razorpayApiHeaders() {
   const basic = Buffer.from(`${config.razorpay.keyId}:${config.razorpay.keySecret}`).toString('base64');
   return { Authorization: `Basic ${basic}`, Accept: 'application/json' };
@@ -1910,7 +1927,8 @@ router.get('/orders', async (req, res) => {
   try {
     const q = applyOrderFilters(req, ordersQuery(req.db));
     const rows = await q.orderBy('sitara_orders.created_at', 'desc');
-    const mapped = rows.map(mapOrder);
+    const razorpayIdByOrder = await razorpayIdsByOrderId(req.db, rows.map((r) => r.id));
+    const mapped = rows.map((r) => ({ ...mapOrder(r), razorpayId: razorpayIdByOrder.get(r.id) || null }));
     // Stale orders float to the top (oldest-unchanged first) so the ones
     // needing attention are never buried under recent activity; everything
     // else keeps the recency order the query already produced.
@@ -1950,17 +1968,7 @@ router.get('/orders/export', async (req, res) => {
       itemsByOrder.get(it.order_id).push(it);
     }
 
-    // An order can (rarely) have more than one matched Razorpay payment —
-    // joined and comma-separated so the export never silently drops one.
-    const razorpayPayments = orderIds.length
-      ? await req.db('sitara_razorpay_payments').whereIn('order_id', orderIds).select('order_id', 'razorpay_payment_id')
-      : [];
-    const razorpayIdByOrder = new Map();
-    for (const p of razorpayPayments) {
-      if (!p.razorpay_payment_id) continue;
-      const existing = razorpayIdByOrder.get(p.order_id);
-      razorpayIdByOrder.set(p.order_id, existing ? `${existing}, ${p.razorpay_payment_id}` : p.razorpay_payment_id);
-    }
+    const razorpayIdByOrder = await razorpayIdsByOrderId(req.db, orderIds);
 
     const rows = [];
     for (const o of orders) {
@@ -2036,7 +2044,8 @@ router.get('/orders/:id', async (req, res) => {
     const order = await ordersQuery(req.db).where({ 'sitara_orders.id': req.params.id }).first();
     if (!order) return res.status(404).json({ error: 'Order not found' });
     const items = await req.db('sitara_order_items').where({ order_id: req.params.id });
-    res.json({ ...mapOrder(order), items: items.map(mapOrderItem) });
+    const razorpayIdByOrder = await razorpayIdsByOrderId(req.db, [order.id]);
+    res.json({ ...mapOrder(order), razorpayId: razorpayIdByOrder.get(order.id) || null, items: items.map(mapOrderItem) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

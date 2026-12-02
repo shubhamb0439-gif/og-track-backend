@@ -767,9 +767,20 @@ module.exports = {
     // follow-up after an initial "authorized" webhook. src/sitaraRazorpayScheduler.js
     // re-syncs directly against Razorpay's own API (the actual source of
     // truth) on this interval so a missed webhook doesn't silently stay
-    // missed. Daily default — this data doesn't need near-real-time
-    // correction, just regular enough that a gap can't go unnoticed for long.
-    backfillIntervalMs: parseInt(process.env.RAZORPAY_BACKFILL_INTERVAL_MS || '', 10) || 24 * 60 * 60 * 1000,
+    // missed.
+    //
+    // Live-confirmed 2026-12-02: a daily interval also left a genuine race
+    // condition uncorrected for up to 24h — a payment's webhook can reach us
+    // and get synced a few seconds BEFORE the matching Shopify order's own
+    // webhook has created its sitara_orders row (confirmed on a real payment:
+    // synced at 12:06:00, the matching order wasn't created until 12:06:04).
+    // syncRazorpayPayment's own 65s retry window doesn't always cover this,
+    // so the payment is left unmatched until the next scheduled re-sync —
+    // which a 24h interval meant could be a full day. Now that the scheduler
+    // is bounded to a trailing window (not all-time) it's cheap enough to run
+    // far more often, so a race-condition miss self-heals within minutes
+    // instead of up to a day.
+    backfillIntervalMs: parseInt(process.env.RAZORPAY_BACKFILL_INTERVAL_MS || '', 10) || 10 * 60 * 1000,
   },
   // Weekly Sitara Razorpay-vs-orders reconciliation email (src/
   // sitaraWeeklyReconciliation.js) — same "pull straight from Razorpay, match

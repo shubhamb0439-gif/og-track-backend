@@ -3895,3 +3895,35 @@ the Executive Overview page itself is already gated today.
 matches the number already shown on that card for the same date; confirm a card whose module is
 disabled for a given company 404s with `MODULE_DISABLED` instead of showing an empty list; confirm
 a non-superadmin user gets a 403 rather than seeing the modal at all.
+
+## 68. Sitara Orders — show the linked Razorpay payment ID (and order date) in the Orders list/detail
+
+**Status: backend built and tested (79/80 tests pass, 1 pre-existing skip). No database change —
+this surfaces data that already existed (the orders page just never showed it).**
+
+`GET /api/:slug/sitara/orders`, `GET /api/:slug/sitara/orders/:id`, and the existing
+`GET /api/:slug/sitara/orders/export` now all return the same new field:
+
+```
+razorpayId: string | null   // e.g. "pay_U65KXvx1qEu4mx", or "pay_abc, pay_def" if more than one
+                             // payment is linked to that order (rare), or null if none yet
+```
+
+`createdAt` was already on every order object returned by these same endpoints (the order's real
+creation date/time) — nothing new needed there, just wire it into whatever view shows the Razorpay
+ID.
+
+**Where to show it:** add a "Razorpay Payment ID" column to the Orders list table (or into the
+row's expandable detail / dropdown, whichever this page already uses for secondary fields), showing
+`razorpayId` next to the order's `createdAt` date — this is specifically so a staff member can
+reconcile an order against Razorpay's own dashboard by eye (same payment ID, same date) without
+needing a separate tool. Show "—" when `razorpayId` is null (a payment hasn't been matched to that
+order yet — this is a real, occasionally-expected state, not a loading glitch). If an order's
+`razorpayId` contains a comma (more than one payment matched to it), that's worth flagging visually
+(e.g. a small warning icon) since it usually means a duplicate/retried payment — worth a second
+look, not necessarily wrong.
+
+**Verification:** open the Orders list, confirm a recent order that has a real Razorpay payment
+shows its payment id and date together; confirm an order with no payment yet shows "—" rather than
+blank/undefined; cross-check one real ID against Razorpay's own dashboard to confirm it's the exact
+same payment.
