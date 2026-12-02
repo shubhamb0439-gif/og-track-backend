@@ -1604,7 +1604,24 @@ async function matchRazorpayPaymentToOrder(db, entity) {
   const amountRupees = Number(entity.amount || 0) / 100; // Razorpay amounts are in paise
   let customer = null;
   if (entity.email) customer = await db('sitara_customers').where({ email: entity.email }).first();
-  if (!customer && entity.contact) customer = await db('sitara_customers').where({ phone: entity.contact }).first();
+  // Confirmed live 2026-12-02: an exact phone match was unreliable enough to
+  // cause a real, confirmed wrong match — two different customers' payments
+  // got cross-linked to each other's orders. Shopify stores a customer's
+  // phone exactly however they typed it at checkout (sometimes with +91,
+  // sometimes without, sometimes with spaces/dashes), while Razorpay's
+  // entity.contact is always a clean +91-prefixed number — an exact-string
+  // match silently fails whenever the two don't happen to agree on format,
+  // which then falls through to the much weaker time-window fallback below.
+  // Comparing just the last 10 digits (a full Indian mobile number) sidesteps
+  // every formatting variant without needing to guess which one is "right".
+  if (!customer && entity.contact) {
+    const last10 = String(entity.contact).replace(/\D/g, '').slice(-10);
+    if (last10.length === 10) {
+      customer = await db('sitara_customers')
+        .whereRaw("RIGHT(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), 10) = ?", [last10])
+        .first();
+    }
+  }
   if (customer) {
     const candidateOrders = await db('sitara_orders').where({ customer_id: customer.id });
     for (const order of candidateOrders) {
