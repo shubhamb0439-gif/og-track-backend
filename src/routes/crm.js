@@ -539,21 +539,234 @@ router.get('/customer-purchase-orders/:id/history', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── Edit a customer PO (header + lines) ─────────────────────────────────────
+// PATCH /customer-purchase-orders/:id. Only fields present in the body
+// change. "items", when sent, is the FULL list of lines: lines with an id are
+// updated, lines without an id are added, existing lines left out are
+// removed. Customer POs are not tied to stock, so nothing here reads or
+// changes inventory. line_total and total_value are always recalculated
+// here (a client-sent totalValue is ignored). Everything runs in ONE
+// transaction.
+//
+// Sales link to a PO only as a whole (sales.customer_po_id) — there is no
+// link from a sale to a specific PO line. A sold unit's product
+// (sale_items.item_id) is matched to PO lines through each line's BOM
+// product (mfg_boms.product_item_id), so the "can't go below what's already
+// sold" rule is checked per product within this PO.
+const CPO_STATUSES = ['open', 'late', 'fulfilled', 'closed', 'cancelled'];
+const money2 = (n) => Math.round(n * 100) / 100;
+const cpoError = (message, httpStatus = 400, code) => Object.assign(new Error(message), { httpStatus, code });
+
+// 'YYYY-MM-DD' -> same string (stored as-is in the DATE column, so no
+// timezone shift); anything else -> null.
+function parseCpoDate(v) {
+  const s = typeof v === 'string' ? v.trim() : '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]) ? s : null;
+}
+
 router.patch('/customer-purchase-orders/:id', async (req, res) => {
   try {
-    const b = req.body;
-    const updates = { updated_at: new Date() };
-    if (b.poNumber !== undefined) updates.po_number = b.poNumber;
-    if (b.status !== undefined) updates.status = b.status;
-    if (b.deliveryDate !== undefined) updates.delivery_date = b.deliveryDate;
-    if (b.paymentTerms !== undefined) updates.payment_terms = b.paymentTerms;
-    if (b.notes !== undefined) updates.notes = b.notes;
-    if (b.totalValue !== undefined) updates.total_value = b.totalValue;
-    await req.db('customer_purchase_orders').where({ id: req.params.id }).update(updates);
-    const saved = await req.db('customer_purchase_orders').where({ id: req.params.id }).first();
-    if (!saved) return res.status(404).json({ error: 'Purchase order not found' });
+    const b = req.body || {};
+    const poId = req.params.id;
+
+    // ── Header validation (no DB writes yet) ──
+    const updates = {};
+    if (b.poNumber !== undefined) {
+      const poNumber = b.poNumber == null ? '' : String(b.poNumber).trim();
+      if (!poNumber) return res.status(400).json({ error: 'poNumber cannot be empty' });
+      if (poNumber.length > 50) return res.status(400).json({ error: 'poNumber must be 50 characters or fewer' });
+      updates.po_number = poNumber;
+    }
+    if (b.customerId !== undefined) {
+      if (!b.customerId) return res.status(400).json({ error: 'customerId cannot be empty' });
+      const customer = await req.db('customers').where({ id: b.customerId }).first();
+      if (!customer) return res.status(400).json({ error: 'Customer not found' });
+      updates.customer_id = b.customerId;
+    }
+    if (b.orderDate !== undefined) {
+      const d = parseCpoDate(b.orderDate);
+      if (!d) return res.status(400).json({ error: 'orderDate must be a valid date in YYYY-MM-DD format' });
+      updates.order_date = d;
+    }
+    if (b.deliveryDate !== undefined) {
+      if (b.deliveryDate === null || b.deliveryDate === '') updates.delivery_date = null;
+      else {
+        const d = parseCpoDate(b.deliveryDate);
+        if (!d) return res.status(400).json({ error: 'deliveryDate must be a valid date in YYYY-MM-DD format' });
+        updates.delivery_date = d;
+      }
+    }
+    if (b.status !== undefined) {
+      if (!CPO_STATUSES.includes(b.status)) return res.status(400).json({ error: `status must be one of: ${CPO_STATUSES.join(', ')}` });
+      updates.status = b.status;
+    }
+    if (b.paymentTerms !== undefined) {
+      const t = b.paymentTerms == null ? '' : String(b.paymentTerms).trim();
+      if (t.length > 200) return res.status(400).json({ error: 'paymentTerms must be 200 characters or fewer' });
+      updates.payment_terms = t || null;
+    }
+    if (b.notes !== undefined) updates.notes = b.notes == null || String(b.notes).trim() === '' ? null : String(b.notes);
+
+    // ── Line validation (shape only; checked against the DB below) ──
+    let incoming = null;
+    if (b.items !== undefined) {
+      if (!Array.isArray(b.items) || !b.items.length) return res.status(400).json({ error: 'At least one line is required' });
+      const seenIds = new Set();
+      incoming = [];
+      for (const [i, line] of b.items.entries()) {
+        const n = i + 1;
+        if (!line || typeof line !== 'object') return res.status(400).json({ error: `Line ${n} is invalid` });
+        if (line.id) {
+          if (seenIds.has(line.id)) return res.status(400).json({ error: `Line ${line.id} appears more than once` });
+          seenIds.add(line.id);
+        }
+        const out = { id: line.id || null, n };
+        if (line.bomId !== undefined) out.bomId = line.bomId;
+        if (line.assemblyQuantity !== undefined) {
+          const q = Number(line.assemblyQuantity);
+          if (line.assemblyQuantity === null || line.assemblyQuantity === '' || !Number.isFinite(q) || q <= 0) {
+            return res.status(400).json({ error: `Line ${n}: assemblyQuantity must be a number greater than 0` });
+          }
+          out.qty = q;
+        }
+        if (line.unitPrice !== undefined) {
+          if (line.unitPrice === null || line.unitPrice === '') out.unitPrice = null;
+          else {
+            const p = Number(line.unitPrice);
+            if (!Number.isFinite(p) || p < 0) return res.status(400).json({ error: `Line ${n}: unitPrice must be a number 0 or more` });
+            out.unitPrice = p;
+          }
+        }
+        if (!out.id) {
+          if (!out.bomId) return res.status(400).json({ error: `Line ${n}: each new line must specify a BOM` });
+          if (out.qty === undefined) return res.status(400).json({ error: `Line ${n}: assemblyQuantity must be a number greater than 0` });
+        }
+        incoming.push(out);
+      }
+    }
+
+    try {
+      await req.db.transaction(async (trx) => {
+        const po = await trx('customer_purchase_orders').where({ id: poId }).first();
+        if (!po) throw cpoError('Purchase order not found', 404);
+
+        if (updates.po_number !== undefined) {
+          const dup = await trx('customer_purchase_orders')
+            .whereRaw('LOWER(LTRIM(RTRIM(po_number))) = ?', [updates.po_number.toLowerCase()])
+            .whereNot({ id: poId }).first();
+          if (dup) throw cpoError(`PO number ${updates.po_number} already exists`, 409, 'PO_NUMBER_EXISTS');
+        }
+
+        const existing = await trx('customer_purchase_order_items').where({ purchase_order_id: poId });
+
+        if (incoming) {
+          const existingById = new Map(existing.map((l) => [l.id, l]));
+          const bomCache = new Map();
+          const getBom = async (bomId) => {
+            if (!bomCache.has(bomId)) bomCache.set(bomId, await trx('mfg_boms').where({ id: bomId }).first() || null);
+            return bomCache.get(bomId);
+          };
+
+          // Build the final set of lines: { row (existing or null), bomId, itemId, qty, unitPrice }
+          const finalLines = [];
+          for (const l of incoming) {
+            const row = l.id ? existingById.get(l.id) : null;
+            if (l.id && !row) throw cpoError(`Line ${l.id} is not on this purchase order`);
+            const bomId = l.bomId !== undefined ? l.bomId : row?.bom_id;
+            if (!bomId && !(row && row.item_id)) throw cpoError(`Line ${l.n}: each line must specify a BOM`);
+            if (bomId && !(await getBom(bomId))) throw cpoError(`BOM ${bomId} not found`);
+            const oldQty = row ? Number(row.bom_id ? row.assembly_quantity : row.quantity) : 0;
+            finalLines.push({
+              row, bomId: bomId || null,
+              // Older lines ordered an inventory item directly (item_id, no BOM)
+              // — kept as such unless a bomId is now given.
+              itemId: bomId ? null : row.item_id,
+              qty: l.qty !== undefined ? l.qty : oldQty,
+              unitPrice: l.unitPrice !== undefined ? l.unitPrice : (row?.unit_price != null ? Number(row.unit_price) : null),
+            });
+          }
+
+          // ── Already-sold guard (per product within this PO) ──
+          const sales = await trx('sales').where({ customer_po_id: poId }).select('id', 'sale_number');
+          if (sales.length) {
+            const soldRows = await trx('sale_items').whereIn('sale_id', sales.map((s) => s.id)).select('item_id', 'quantity');
+            const soldByProduct = new Map();
+            for (const s of soldRows) soldByProduct.set(s.item_id, (soldByProduct.get(s.item_id) || 0) + Number(s.quantity || 0));
+            const productOf = async (bomId, itemId) => (bomId ? (await getBom(bomId))?.product_item_id : itemId);
+            const qtyByProduct = async (lines, pick) => {
+              const m = new Map();
+              for (const l of lines) {
+                const p = await productOf(...pick(l));
+                if (p) m.set(p, (m.get(p) || 0) + Number(pick(l)[2] || 0));
+              }
+              return m;
+            };
+            const before = await qtyByProduct(existing, (r) => [r.bom_id, r.item_id, r.bom_id ? r.assembly_quantity : r.quantity]);
+            const after = await qtyByProduct(finalLines, (l) => [l.bomId, l.itemId, l.qty]);
+            for (const [productId, sold] of soldByProduct) {
+              const newQty = after.get(productId) || 0;
+              const oldQty = before.get(productId) || 0;
+              if (newQty < sold - 1e-9 && newQty < oldQty) {
+                const product = await trx('inv_items').where({ id: productId }).select('name').first();
+                const name = product?.name || productId;
+                throw cpoError(
+                  `${sold} of "${name}" has already been sold under this PO (${sales.map((s) => s.sale_number).join(', ')}), `
+                  + `so its quantity can't be reduced below ${sold} or its line removed. Header fields and prices can still be changed.`,
+                  400, 'BELOW_SOLD_QUANTITY',
+                );
+              }
+            }
+          }
+
+          // ── Apply line changes ──
+          const keepIds = new Set(finalLines.filter((l) => l.row).map((l) => l.row.id));
+          const removeIds = existing.filter((r) => !keepIds.has(r.id)).map((r) => r.id);
+          if (removeIds.length) await trx('customer_purchase_order_items').whereIn('id', removeIds).delete();
+          for (const l of finalLines) {
+            const lineTotal = l.unitPrice != null ? money2(l.qty * l.unitPrice) : null;
+            const cols = l.bomId
+              ? { bom_id: l.bomId, assembly_quantity: l.qty, item_id: null, quantity: null }
+              : { item_id: l.itemId, quantity: l.qty, bom_id: null, assembly_quantity: null };
+            // Same price/total storage as POST: 0 is stored as NULL.
+            Object.assign(cols, { unit_price: l.unitPrice || null, line_total: lineTotal || null });
+            if (l.row) await trx('customer_purchase_order_items').where({ id: l.row.id }).update(cols);
+            else {
+              await trx('customer_purchase_order_items').insert({
+                id: 'cpoi_' + Date.now() + Math.random().toString(36).slice(2, 6),
+                purchase_order_id: poId, ...cols,
+              });
+            }
+          }
+        }
+
+        // ── Server-side totals (client totalValue ignored) ──
+        const lines = await trx('customer_purchase_order_items').where({ purchase_order_id: poId });
+        let totalValue = 0;
+        for (const l of lines) {
+          const qty = Number(l.bom_id ? l.assembly_quantity : l.quantity) || 0;
+          const lineTotal = l.unit_price != null ? money2(qty * Number(l.unit_price)) : null;
+          const stored = l.line_total != null ? Number(l.line_total) : null;
+          if ((lineTotal || null) !== (stored || null)) {
+            await trx('customer_purchase_order_items').where({ id: l.id }).update({ line_total: lineTotal || null });
+          }
+          totalValue += lineTotal || 0;
+        }
+        await trx('customer_purchase_orders').where({ id: poId }).update({
+          ...updates, total_value: money2(totalValue), updated_at: new Date(),
+        });
+      });
+    } catch (e) {
+      if (e.httpStatus) return res.status(e.httpStatus).json({ error: e.message, ...(e.code ? { code: e.code } : {}) });
+      throw e;
+    }
+
+    const saved = await req.db('customer_purchase_orders').where({ id: poId }).first();
+    const savedItems = await req.db('customer_purchase_order_items').where({ purchase_order_id: poId });
     req.io.to(req.company.slug).emit('crm:customer_po_updated', mapPO(saved));
-    res.json(mapPO(saved));
+    res.json({ ...mapPO(saved), items: savedItems.map(mapPOItem) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
