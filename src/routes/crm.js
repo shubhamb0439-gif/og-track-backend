@@ -440,43 +440,30 @@ router.post('/customer-purchase-orders', async (req, res) => {
     const customer = await req.db('customers').where({ id: customerId }).first();
     if (!customer) return res.status(400).json({ error: 'Customer not found' });
 
-    // Every line must reference a BOM going forward — building a customer PO
-    // always means "manufacture N units of this assembly", not ordering raw
-    // inventory items directly.
-    const shortfalls = [];
+    // A customer PO is only a record of what the customer ordered — it is NOT
+    // tied to stock. Creating one never reads or checks inventory /
+    // component stock (whatever quantity is entered is saved as-is), and
+    // never reserves or moves stock or creates inventory, manufacturing or
+    // sales records. Real stock checks happen later, when stock actually
+    // moves: building an assembly (manufacturing.js) and recording a sale
+    // (sales.js).
+    // Every line must reference a BOM — a customer PO line means "N units of
+    // this assembly", not raw inventory items ordered directly.
     const preparedLines = [];
     for (const line of items) {
       if (!line.bomId) return res.status(400).json({ error: 'Each PO line must specify a BOM' });
-      const qty = Number(line.assemblyQuantity || 0);
-      if (!qty || qty <= 0) return res.status(400).json({ error: 'Each PO line needs a positive assembly quantity' });
+      const qty = Number(line.assemblyQuantity);
+      if (!Number.isFinite(qty) || qty <= 0) return res.status(400).json({ error: 'Each PO line needs a positive assembly quantity' });
+      let unitPrice = 0;
+      if (line.unitPrice !== undefined && line.unitPrice !== null && line.unitPrice !== '') {
+        unitPrice = Number(line.unitPrice);
+        if (!Number.isFinite(unitPrice) || unitPrice < 0) return res.status(400).json({ error: 'Unit price must be a number 0 or more' });
+      }
 
       const bom = await req.db('mfg_boms').where({ id: line.bomId }).first();
       if (!bom) return res.status(400).json({ error: `BOM ${line.bomId} not found` });
 
-      // If the finished product's own stock already covers this line, the
-      // order can be fulfilled straight from existing inventory — skip the
-      // component-level check entirely rather than demanding raw-component
-      // stock for units that don't need to be built. Only fall back to the
-      // BOM/component check when finished-goods stock can't cover it alone.
-      const product = await req.db('inv_items').where({ id: bom.product_item_id }).first();
-      const finishedStock = Number(product?.stock || 0);
-      if (finishedStock < qty) {
-        const bomLines = await req.db('mfg_bom_lines').where({ bom_id: line.bomId });
-        if (!bomLines.length) return res.status(400).json({ error: `BOM "${bom.name}" has no components defined` });
-
-        for (const bl of bomLines) {
-          const component = await req.db('inv_items').where({ id: bl.component_item_id }).first();
-          const required = Number(bl.quantity_per_unit) * qty;
-          const available = Number(component?.stock || 0);
-          if (available < required) {
-            shortfalls.push(`${component?.name || bl.component_item_id}: need ${required} for "${bom.name}" x${qty}, have ${available}`);
-          }
-        }
-      }
-      preparedLines.push({ bom, qty, unitPrice: Number(line.unitPrice || 0) });
-    }
-    if (shortfalls.length) {
-      return res.status(400).json({ error: 'Not enough component stock to fulfil this PO: ' + shortfalls.join('; ') });
+      preparedLines.push({ bom, qty, unitPrice });
     }
 
     const id = 'cpo_' + Date.now();
