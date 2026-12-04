@@ -3928,6 +3928,19 @@ shows its payment id and date together; confirm an order with no payment yet sho
 blank/undefined; cross-check one real ID against Razorpay's own dashboard to confirm it's the exact
 same payment.
 
+**FIX NEEDED (confirmed live 2026-12-02): the Orders search box doesn't find a Razorpay payment
+ID, even though it correctly finds an order number.** The backend's `GET /orders?search=...`
+already matches order number, customer name, AND a linked Razorpay payment id in one query
+(confirmed directly against production — searching a real payment id through this exact endpoint
+correctly returns its order). Since order-number search works but payment-ID search doesn't, the
+Orders page is almost certainly filtering **client-side** over whatever order list it already has
+in memory (likely checking only `orderNumber`/`customerName`), rather than sending every search
+keystroke to the backend's `search` query param. Fix: make the search box always call
+`GET /orders?search=<term>` (debounced as it already presumably does for order-number search) and
+render whatever comes back — don't special-case or client-side-filter on top of it. This also means
+the search box will then correctly find a payment by partial ID without any other code change,
+since the backend already handles it.
+
 ## 69. Sitara Orders — show whether a payment was international, and a filter for it
 
 **Status: backend built and tested (79/80 tests pass, 1 pre-existing skip). New SQL patch

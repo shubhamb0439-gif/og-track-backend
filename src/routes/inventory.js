@@ -503,7 +503,10 @@ router.delete('/items/:id', async (req, res) => {
       .first();
     if (usedAsComponent) return res.status(400).json({ error: 'This item is used as a component in a BOM and cannot be deleted.' });
 
-    const usedInAssembly = await req.db('mfg_assemblies').where({ product_item_id: req.params.id }).whereNot({ status: 'reversed' }).first();
+    // An 'on_hold' assembly never actually consumed stock or produced this
+    // item — nothing has really been "built" yet — so it shouldn't count
+    // here any more than a reversed one does.
+    const usedInAssembly = await req.db('mfg_assemblies').where({ product_item_id: req.params.id }).whereNotIn('status', ['reversed', 'on_hold']).first();
     if (usedInAssembly) return res.status(400).json({ error: 'This item has been built via an active assembly and cannot be deleted.' });
 
     // Only count component consumption from assemblies that are still
@@ -591,6 +594,11 @@ router.post('/items/:id/adjust-stock', async (req, res) => {
     await recomputeItemStock(req.db, req.params.id);
     const saved = await req.db('inv_items').where({ id: req.params.id }).first();
     req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
+    // A positive adjustment means more of this item is now on the shelf —
+    // an on-hold Manufacturing assembly waiting on this exact component may
+    // now be buildable. A negative one only ever makes a shortage worse, so
+    // never helps an on-hold assembly and is skipped.
+    if (Number(delta) > 0) req.io.to(req.company.slug).emit('mfg:assemblies_stock_changed', { itemId: req.params.id });
     res.json(mapItem(saved));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -805,6 +813,7 @@ router.post('/items/:id/receive-from-customer', async (req, res) => {
     await recomputeItemStock(req.db, req.params.id);
     const saved = await req.db('inv_items').where({ id: req.params.id }).first();
     req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
+    req.io.to(req.company.slug).emit('mfg:assemblies_stock_changed', { itemId: req.params.id });
     // Unit cost as actually stored on the new lot (same value GET /returns shows).
     const savedLot = await req.db('inv_stock_lots').where({ id: lotId }).select('unit_cost').first();
     const savedUnitCost = savedLot && savedLot.unit_cost != null ? Number(savedLot.unit_cost) : null;
@@ -882,6 +891,9 @@ router.post('/items/receive-from-customer-batch', async (req, res) => {
     const batchLots = await req.db('inv_stock_lots').whereIn('id', results.map(r => r.lotId)).select('id', 'unit_cost');
     const costByLot = new Map(batchLots.map(l => [l.id, l.unit_cost != null ? Number(l.unit_cost) : null]));
     for (const r of results) r.unitCost = costByLot.has(r.lotId) ? costByLot.get(r.lotId) : null;
+    for (const itemId of new Set(lines.map((l) => l.itemId))) {
+      req.io.to(req.company.slug).emit('mfg:assemblies_stock_changed', { itemId });
+    }
     res.json({ batchId, results });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -2204,6 +2216,7 @@ router.post('/purchases/:id/receive', async (req, res) => {
     for (const itemId of touchedItemIds) {
       const savedItem = await req.db('inv_items').where({ id: itemId }).first();
       req.io.to(req.company.slug).emit('inv:item_updated', mapItem(savedItem));
+      req.io.to(req.company.slug).emit('mfg:assemblies_stock_changed', { itemId });
     }
     const saved = await req.db('inv_purchases').where({ id: req.params.id }).first();
     req.io.to(req.company.slug).emit('inv:purchase_updated', mapPurchase(saved));
@@ -2250,6 +2263,7 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
 
     const existingLines = await req.db('inv_purchase_items').where({ purchase_id: req.params.id });
     const touchedItemIds = new Set();
+    const increasedItemIds = new Set();
 
     const hasIncrease = lines.some(update => {
       const line = existingLines.find(l => l.id === update.purchaseItemId);
@@ -2300,6 +2314,7 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
             invoiceNumber,
           });
           await createSerialUnitsForLot(trx, { itemId: line.item_id, lotId, purchaseItemId: line.id, quantity: delta });
+          increasedItemIds.add(line.item_id);
         } else {
           // Receiving was reduced (e.g. correcting an over-receipt) — consume
           // back out of that item's stock. This is a rare correction path, so
@@ -2343,6 +2358,9 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
     for (const itemId of touchedItemIds) {
       const savedItem = await req.db('inv_items').where({ id: itemId }).first();
       req.io.to(req.company.slug).emit('inv:item_updated', mapItem(savedItem));
+    }
+    for (const itemId of increasedItemIds) {
+      req.io.to(req.company.slug).emit('mfg:assemblies_stock_changed', { itemId });
     }
 
     const saved = await req.db('inv_purchases').where({ id: req.params.id }).first();
