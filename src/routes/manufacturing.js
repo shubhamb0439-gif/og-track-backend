@@ -56,26 +56,34 @@ router.get('/boms', async (req, res) => {
 // BOM itself so it always reflects each component's current cost.
 router.get('/boms/:id', async (req, res) => {
   try {
-    const bom = await req.db('mfg_boms').where({ id: req.params.id }).first();
-    if (!bom) return res.status(404).json({ error: 'BOM not found' });
-    const lines = await req.db('mfg_bom_lines').where({ bom_id: req.params.id });
-    const componentIds = [...new Set(lines.map(l => l.component_item_id))];
-    const components = componentIds.length ? await req.db('inv_items').whereIn('id', componentIds) : [];
-    const costById = Object.fromEntries(components.map(c => [c.id, Number(c.avg_cost || 0)]));
-    const manufacturingPrice = lines.reduce((sum, l) => sum + Number(l.quantity_per_unit) * (costById[l.component_item_id] || 0), 0);
-
-    // componentItemName/componentSerialTracked let the Build Assembly form
-    // know, without a second round trip, which lines need a serial-number
-    // input per physical piece (see POST /assemblies's componentSerials).
-    const componentById = Object.fromEntries(components.map(c => [c.id, c]));
-    const enrichedLines = lines.map(l => ({
-      ...mapBomLine(l),
-      componentItemName: componentById[l.component_item_id]?.name || null,
-      componentSerialTracked: !!componentById[l.component_item_id]?.serial_tracked,
-    }));
-    res.json({ ...mapBom(bom), manufacturingPrice, lines: enrichedLines });
+    const detail = await loadBomDetail(req.db, req.params.id);
+    if (!detail) return res.status(404).json({ error: 'BOM not found' });
+    res.json(detail);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
+
+// The GET /boms/:id response for one BOM (null if it doesn't exist) — also
+// returned by POST /boms/:id/duplicate.
+async function loadBomDetail(db, bomId) {
+  const bom = await db('mfg_boms').where({ id: bomId }).first();
+  if (!bom) return null;
+  const lines = await db('mfg_bom_lines').where({ bom_id: bomId });
+  const componentIds = [...new Set(lines.map(l => l.component_item_id))];
+  const components = componentIds.length ? await db('inv_items').whereIn('id', componentIds) : [];
+  const costById = Object.fromEntries(components.map(c => [c.id, Number(c.avg_cost || 0)]));
+  const manufacturingPrice = lines.reduce((sum, l) => sum + Number(l.quantity_per_unit) * (costById[l.component_item_id] || 0), 0);
+
+  // componentItemName/componentSerialTracked let the Build Assembly form
+  // know, without a second round trip, which lines need a serial-number
+  // input per physical piece (see POST /assemblies's componentSerials).
+  const componentById = Object.fromEntries(components.map(c => [c.id, c]));
+  const enrichedLines = lines.map(l => ({
+    ...mapBomLine(l),
+    componentItemName: componentById[l.component_item_id]?.name || null,
+    componentSerialTracked: !!componentById[l.component_item_id]?.serial_tracked,
+  }));
+  return { ...mapBom(bom), manufacturingPrice, lines: enrichedLines };
+}
 
 router.post('/boms', async (req, res) => {
   try {
@@ -125,31 +133,148 @@ router.post('/boms', async (req, res) => {
   }
 });
 
+// Name rules shared by PATCH /boms/:id and POST /boms/:id/duplicate.
+function cleanBomName(v) {
+  const name = v == null ? '' : String(v).trim();
+  if (!name) return { error: 'name cannot be empty' };
+  if (name.length > 200) return { error: 'name must be 200 characters or fewer' };
+  return { name };
+}
+
+// Checks a finished good for a BOM: it must exist, must not be one of the
+// BOM's own components, and must not already have a different BOM
+// (mfg_boms.product_item_id is UNIQUE — one BOM per finished good).
+// Returns null when OK, else { error, code? }.
+async function checkFinishedGood(db, productItemId, componentItemIds, ownBomId) {
+  const product = await db('inv_items').where({ id: productItemId }).first();
+  if (!product) return { error: 'Product item not found' };
+  if (componentItemIds.includes(productItemId)) {
+    return { error: `"${product.name}" is one of this BOM's components, so it can't also be its finished good.` };
+  }
+  const other = await db('mfg_boms').where({ product_item_id: productItemId }).whereNot({ id: ownBomId || '' }).first();
+  if (other) {
+    return { error: `"${product.name}" already has a BOM ("${other.name}") — each finished good can only have one BOM.`, code: 'PRODUCT_HAS_BOM' };
+  }
+  return null;
+}
+
 router.patch('/boms/:id', async (req, res) => {
   try {
     const bom = await req.db('mfg_boms').where({ id: req.params.id }).first();
     if (!bom) return res.status(404).json({ error: 'BOM not found' });
-    const { name, notes, lines } = req.body;
+    const { name, notes, lines, productItemId } = req.body;
     const updates = { updated_at: new Date() };
-    if (name !== undefined) updates.name = name;
-    if (notes !== undefined) updates.notes = notes;
-    await req.db('mfg_boms').where({ id: req.params.id }).update(updates);
-    if (Array.isArray(lines)) {
-      await req.db('mfg_bom_lines').where({ bom_id: req.params.id }).delete();
-      for (const line of lines) {
-        if (!line.componentItemId || !line.quantityPerUnit) continue;
-        await req.db('mfg_bom_lines').insert({
-          id: 'boml_' + Date.now() + Math.random().toString(36).slice(2, 6),
-          bom_id: req.params.id, component_item_id: line.componentItemId,
-          quantity_per_unit: line.quantityPerUnit,
-        });
-      }
+    if (name !== undefined) {
+      const n = cleanBomName(name);
+      if (n.error) return res.status(400).json({ error: n.error });
+      updates.name = n.name;
     }
+    if (notes !== undefined) updates.notes = notes;
+
+    // Changing the finished good: blocked once assemblies have been built
+    // from this BOM (mfg_assemblies.bom_id, ignoring reversed ones — same
+    // rule DELETE /boms/:id uses), since their units/stock are recorded
+    // against the old finished good.
+    if (productItemId !== undefined && productItemId !== bom.product_item_id) {
+      if (!productItemId) return res.status(400).json({ error: 'productItemId cannot be empty' });
+      const built = await req.db('mfg_assemblies').where({ bom_id: bom.id }).whereNot({ status: 'reversed' }).first();
+      if (built) {
+        return res.status(400).json({ error: "This BOM already has assemblies built, so its finished good can't be changed. Duplicate it instead.", code: 'BOM_HAS_ASSEMBLIES' });
+      }
+      const componentIds = Array.isArray(lines)
+        ? lines.filter(l => l.componentItemId && l.quantityPerUnit).map(l => l.componentItemId)
+        : (await req.db('mfg_bom_lines').where({ bom_id: bom.id })).map(l => l.component_item_id);
+      const problem = await checkFinishedGood(req.db, productItemId, componentIds, bom.id);
+      if (problem) return res.status(400).json({ error: problem.error, ...(problem.code ? { code: problem.code } : {}) });
+      updates.product_item_id = productItemId;
+    }
+
+    // Header + lines in one transaction (a failure changes nothing).
+    await req.db.transaction(async (trx) => {
+      await trx('mfg_boms').where({ id: req.params.id }).update(updates);
+      if (Array.isArray(lines)) {
+        await trx('mfg_bom_lines').where({ bom_id: req.params.id }).delete();
+        for (const line of lines) {
+          if (!line.componentItemId || !line.quantityPerUnit) continue;
+          await trx('mfg_bom_lines').insert({
+            id: 'boml_' + Date.now() + Math.random().toString(36).slice(2, 6),
+            bom_id: req.params.id, component_item_id: line.componentItemId,
+            quantity_per_unit: line.quantityPerUnit,
+          });
+        }
+      }
+    });
     const saved = await req.db('mfg_boms').where({ id: req.params.id }).first();
     const savedLines = await req.db('mfg_bom_lines').where({ bom_id: req.params.id });
     req.io.to(req.company.slug).emit('mfg:bom_updated', mapBom(saved));
     res.json({ ...mapBom(saved), lines: savedLines.map(mapBomLine) });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    if (/UQ_mfg_boms_product/i.test(e.message)) {
+      return res.status(400).json({ error: 'That item already has a BOM. Refresh and try again.', code: 'PRODUCT_HAS_BOM' });
+    }
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// POST /boms/:id/duplicate — copy a BOM (notes + every component line, with
+// new ids) as a new BOM, in one transaction. Body (optional):
+// { name, productItemId } — defaults: "<original name> (Copy)" and the
+// original's finished good. Assemblies / build history are NOT copied.
+// NOTE: mfg_boms.product_item_id is UNIQUE (one BOM per finished good), so
+// until that constraint is relaxed, keeping the original's finished good is
+// rejected with a clear 400 — the copy needs a finished good with no BOM.
+router.post('/boms/:id/duplicate', async (req, res) => {
+  try {
+    const source = await req.db('mfg_boms').where({ id: req.params.id }).first();
+    if (!source) return res.status(404).json({ error: 'BOM not found' });
+    const b = req.body || {};
+
+    let name;
+    if (b.name !== undefined && b.name !== null && String(b.name).trim() !== '') {
+      const n = cleanBomName(b.name);
+      if (n.error) return res.status(400).json({ error: n.error });
+      name = n.name;
+    } else {
+      name = `${source.name.slice(0, 200 - ' (Copy)'.length)} (Copy)`;
+    }
+    const productItemId = b.productItemId || source.product_item_id;
+
+    const sourceLines = await req.db('mfg_bom_lines').where({ bom_id: source.id });
+    const problem = await checkFinishedGood(req.db, productItemId, sourceLines.map(l => l.component_item_id), null);
+    if (problem) {
+      const sameProduct = productItemId === source.product_item_id;
+      return res.status(400).json({
+        error: sameProduct
+          ? `${problem.error} Choose a different finished good for the copy.`
+          : problem.error,
+        ...(problem.code ? { code: problem.code } : {}),
+      });
+    }
+
+    const id = 'bom_' + Date.now() + Math.random().toString(36).slice(2, 6);
+    await req.db.transaction(async (trx) => {
+      await trx('mfg_boms').insert({
+        id, name, product_item_id: productItemId,
+        notes: source.notes || null, created_by: req.user?.userId || null,
+      });
+      for (const l of sourceLines) {
+        await trx('mfg_bom_lines').insert({
+          id: 'boml_' + Date.now() + Math.random().toString(36).slice(2, 6),
+          bom_id: id, component_item_id: l.component_item_id,
+          quantity_per_unit: l.quantity_per_unit,
+        });
+      }
+    });
+
+    const saved = await req.db('mfg_boms').where({ id }).first();
+    req.io.to(req.company.slug).emit('mfg:bom_created', mapBom(saved));
+    res.json(await loadBomDetail(req.db, id));
+  } catch (e) {
+    if (/UQ_mfg_boms_product/i.test(e.message)) {
+      return res.status(400).json({ error: 'That item already has a BOM. Refresh and try again.', code: 'PRODUCT_HAS_BOM' });
+    }
+    res.status(500).json({ error: e.message });
+  }
 });
 
 router.delete('/boms/:id', async (req, res) => {
