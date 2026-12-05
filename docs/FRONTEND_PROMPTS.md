@@ -3979,3 +3979,261 @@ only covers the trailing 45 days on its own.
 **Verification:** find (or wait for) a real order paid by an international card, confirm the badge
 shows and `?international=true` includes it; confirm a UPI-paid order never shows the badge and is
 excluded by `?international=true`; confirm `?international=false` returns the bulk of normal orders.
+
+## 70. Manufacturing — link on-hold assemblies to the vendor Purchase Orders raised to cover them
+
+**Status: backend built and tested (79/80 tests pass, 1 pre-existing skip). Needs the SQL in
+`sql/patch_mfg_assembly_purchase_links.sql` run once (new table, no FKs, no existing data touched).**
+
+Builds on the existing "on-hold assembly" feature (an assembly created when component stock was
+short — see its own Assembly page / shortages list). This lets someone record "I raised PO #123 to
+cover the missing bolts on this on-hold assembly" and see that link from either side — the Assembly
+page, or the Purchases page. **The link is pure tracking/bookkeeping — it never affects whether an
+assembly is actually ready to build.** "Ready to build" always comes from real current stock, exactly
+as it did before this feature existed; linking a PO to an assembly does not make it buildable by
+itself, and an assembly can become buildable (stock simply arrived some other way) with no PO ever
+linked at all.
+
+### 1. Create a purchase AND link it to one or more on-hold assemblies in one step
+
+`POST /api/:slug/inventory/purchases` gains an optional field, alongside the existing `lines`:
+
+```
+POST /api/:slug/inventory/purchases
+{
+  poNumber, vendorId, orderDate, expectedDate, invoiceNumber, currency, notes,
+  lines: [ ... ],                      // unchanged — existing PO line items
+  assemblyLinks: [                      // NEW, optional
+    { assemblyId: "asm_123", componentItemId: "item_456", quantity: 10 },
+    { assemblyId: "asm_789" }           // componentItemId/quantity are both optional
+  ]
+}
+```
+
+- `assemblyId` is required on every entry; the assembly must exist and must currently be `on_hold`
+  (a 400 is returned by name otherwise: `"Assembly <number> is not on hold — only an on-hold assembly
+  can be linked to a purchase."`).
+- `componentItemId` is optional, but if given it must be one of the item IDs in this same PO's
+  `lines` (400: `"componentItemId <id> is not one of this purchase's line items."`) — the idea being
+  "this specific PO line is what's meant to cover that specific missing component."
+- `quantity` is optional free-form bookkeeping (how many of that component this PO is meant to
+  cover) — not validated against the actual shortage amount.
+- A bad link in the array fails the WHOLE request before anything is created — no half-created
+  purchase is ever left behind.
+
+Response (200) is the existing purchase-creation shape plus one new array:
+
+```
+{
+  ...existing purchase fields (id, poNumber, vendorId, status, ...),
+  items: [ ... ],                       // unchanged
+  assemblyLinks: [
+    { id, assemblyId, purchaseId, componentItemId, quantity, createdBy, createdAt }
+  ]
+}
+```
+
+### 2. Link an EXISTING purchase to an on-hold assembly (from the Assembly page)
+
+```
+POST /api/:slug/manufacturing/assemblies/:id/purchase-links
+{ purchaseId: "po_123", componentItemId: "item_456", quantity: 10 }   // componentItemId/quantity optional
+```
+
+- 404 if the assembly doesn't exist; 400 `"Only an on-hold assembly can be linked to a purchase."` if
+  it isn't `on_hold`.
+- 400 `"Purchase not found"` if `purchaseId` doesn't resolve.
+- 400 `"componentItemId is not one of this purchase's line items."` — same rule as above.
+
+Response (200) — the full assembly object (same shape `GET /assemblies/:id` already returns) plus its
+current `linkedPurchases` (see shape in section 4 below), so the Assembly page can just replace its
+local state with the response:
+
+```
+{ ...assembly fields, linkedPurchases: [ { linkId, purchaseId, poNumber, vendorName, status,
+  componentItemId, componentName, quantityLinked, quantityReceived }, ... ] }
+```
+
+### 3. Unlink
+
+```
+DELETE /api/:slug/manufacturing/assemblies/:id/purchase-links/:linkId
+```
+
+- 404 if the assembly or that specific link (on that assembly) doesn't exist.
+- **Not restricted to on-hold** — a link can be removed even after the assembly has been built or
+  reversed (it's just correcting/tidying a historical record at that point).
+- Response (200): same `{ ...assembly fields, linkedPurchases: [...] }` shape as section 2.
+
+### 4. Seeing the links — Assembly page (GET endpoints)
+
+`GET /api/:slug/manufacturing/assemblies` — every `on_hold` row now also carries:
+
+```
+linkedPurchases: [
+  {
+    linkId, purchaseId, poNumber, vendorName,
+    status,              // the PURCHASE's status: pending | partial | received | cancelled
+    componentItemId, componentName,   // null/null if the link wasn't tied to a specific component
+    quantityLinked,      // the quantity recorded when linking (nullable, pure bookkeeping)
+    quantityReceived,    // how much of that component has actually been received on that PO so far
+                          // (null if componentItemId is null — nothing specific to check)
+  }
+]
+```
+(`completed`/`reversed` rows get `linkedPurchases: null`, same convention as their `shortages`/
+`readyToBuild` fields.)
+
+`GET /api/:slug/manufacturing/assemblies/:id` — now ALWAYS includes `linkedPurchases` in the same
+shape as above (regardless of status — links are kept and still shown after an assembly is built or
+reversed, for history; `shortages`/`readyToBuild` stay `on_hold`-only as before).
+
+### 5. Seeing the links — Purchases page (GET endpoints)
+
+`GET /api/:slug/inventory/purchases` — every purchase now also carries:
+
+```
+linkedAssemblies: [
+  { assemblyId, assemblyNumber, name, status, readyToBuild }
+  // status: on_hold | completed | reversed (the ASSEMBLY's status)
+  // readyToBuild: true/false if status is on_hold (computed fresh from current stock), else null
+]
+```
+
+New optional filter: `GET /api/:slug/inventory/purchases?forAssemblies=true` — returns only
+purchases that have at least one assembly link (combinable with the existing `?status=`/`?vendorId=`
+filters). Useful for a "Purchases for Manufacturing" view.
+
+`GET /api/:slug/inventory/purchases/all-items` and `GET /api/:slug/inventory/purchases/:id` — every
+purchase LINE now also carries:
+
+```
+assemblyLinks: [
+  { linkId, assemblyId, assemblyNumber, name, status, quantity }
+]
+```
+(empty array if that specific line isn't linked to anything — this only ever matches links that were
+tied to that exact component via `componentItemId`; a link with no `componentItemId` only shows up
+under the purchase's own `linkedAssemblies`, not under any one line.)
+
+### 6. Real-time refresh
+
+Creating/deleting a link emits the SAME existing socket events both pages already listen for —
+`mfg:assembly_updated` (full assembly payload) and `inv:purchase_updated` (full purchase payload) —
+so no new socket event name to wire up; both pages should already refresh on these if they're
+handling them for any other reason (e.g. a build or a receive).
+
+### Suggested UI
+
+- **Assembly page** (on an on-hold assembly's detail view): a small "Linked Purchases" section
+  listing each linked PO (number, vendor, status, which component, qty linked/received), with a
+  "Link a purchase" button opening a small picker (search/select an existing PO, optionally pick
+  one of its line items as the component, optionally enter a quantity) and an unlink (×) per row.
+- **Purchases page**: a small badge/icon on any PO row that has `linkedAssemblies.length > 0` (e.g.
+  "Linked to 2 assemblies"), expandable to show which ones and their status; add a
+  "For Manufacturing" filter toggle wired to `?forAssemblies=true`.
+- **Create Purchase modal**: an optional "Link to on-hold assembly" step — if the PO is being raised
+  specifically to cover a shortage (e.g. reached via a "Buy this" action from the Shortages list),
+  pre-fill `assemblyLinks` with that assembly/component already selected.
+
+### How to test
+
+1. Run `sql/patch_mfg_assembly_purchase_links.sql` once.
+2. Create an on-hold assembly (insufficient stock + `allowOnHold: true` on `POST /assemblies`).
+3. Create a purchase with `assemblyLinks` pointing at it — confirm the response includes the new
+   link, and `GET /assemblies` now shows it under `linkedPurchases`.
+4. From the Purchases side, confirm that same purchase's `linkedAssemblies` shows the assembly with
+   the correct `readyToBuild` (should be `false` until real stock catches up).
+5. Receive the purchase (or enough of it) — confirm `quantityReceived` updates and, once the
+   assembly's actual stock requirement is met, `readyToBuild` flips to `true` — purely from stock,
+   with the link untouched.
+6. Unlink via the DELETE endpoint — confirm it disappears from both sides.
+7. Delete the purchase entirely — confirm its links are gone from the assembly's `linkedPurchases`
+   (deleting a purchase removes its links; deleting an on-hold assembly does NOT remove its links,
+   they just stop resolving to anything useful on the purchase side).
+8. Try linking a `completed` (not on-hold) assembly — confirm it's rejected with a clear error.
+
+---
+
+## 71. BUG FIX — "This assembly is for a Purchase Order" checkbox shows no PO dropdown
+
+**Status: backend already supports this fully, no backend change needed — this is a pure
+frontend gap.** On the Create Assembly modal (Manufacturing), ticking "This assembly is for a
+Purchase Order" currently does nothing visible — no dropdown (and no free-text field) appears
+for picking which customer PO this assembly batch is for, even though real, open customer POs
+exist for the selected BOM. Confirmed by reading the code: `mfg_assemblies.customer_po_number`
+is a plain, unenforced string column (no FK, matching the exact same "no foreign keys" pattern
+used in prompt #70's purchase-links table) — `POST /assemblies` and `PATCH /assemblies/:id`
+already accept any string for `customerPoNumber` and just store it as-is. The only missing
+piece is the UI to let the user PICK a real customer PO instead of leaving the field with
+nothing to select.
+
+**Real data is already available** via the existing CRM endpoint:
+```
+GET /api/:slug/crm/customer-purchase-orders?status=open
+```
+Each row already includes everything needed to build this dropdown, with no new backend work:
+```json
+[{
+  "id": "cpo_...", "poNumber": "PO-1042", "customerId": "...", "status": "open",
+  "customerName": "Ishida Inspira", "customerEmail": "...", "totalQuantity": 5,
+  "items": [
+    { "id": "...", "bomId": "bom_...", "bomName": "Compact UV → Ishida Inspira LH Model",
+      "assemblyQuantity": 5, "quantityFulfilled": 0, "unitPrice": ..., "lineTotal": ... }
+  ]
+}]
+```
+
+**One important thing to check FIRST, before touching any frontend code**: `GET /api/:slug/crm/*`
+is gated behind the `crm` module (`requireModule('crm')` in `server.js`), which is SEPARATE from
+the `manufacturing` module this screen otherwise lives under. If a company has Manufacturing
+enabled but not CRM, this call 403s and the dropdown would correctly have nothing to show — for
+Cajo specifically, confirm in masteradmin that the `crm` module is enabled for that company
+before assuming this is purely a frontend bug. If CRM turns out to be disabled somewhere, the
+fix below should still fail soft (see step 4), not break the checkbox/modal entirely.
+
+```
+Fix the Create Assembly modal so ticking "This assembly is for a Purchase Order" actually shows
+a way to pick a real customer PO, instead of showing nothing.
+
+1. Find the Create Assembly modal's "This assembly is for a Purchase Order" checkbox (Manufacturing
+   module — the same modal with "Select BOM", "Assembly Name", "Quantity", "Will draw from" stock
+   sections already built per prompt #8). When checked, call
+   GET /api/:slug/crm/customer-purchase-orders?status=open (only once the BOM has been selected,
+   since filtering below needs it).
+2. Filter the returned list down to POs whose `items` array contains at least one entry with
+   `bomId` equal to the currently-selected BOM's id — this is the same BOM shown at the top of
+   the modal ("Compact UV -> Ishida Inspira LH Model" in the screenshot). Render each match as a
+   dropdown option, something like "PO-1042 -- Ishida Inspira (needs 5, 0 fulfilled so far)" using
+   that PO's `poNumber`, `customerName`, and the matching item's `assemblyQuantity`/
+   `quantityFulfilled`. If zero POs match the selected BOM, show a plain inline message ("No open
+   customer POs reference this BOM yet") rather than an empty/broken-looking dropdown.
+3. On selecting a PO, store its `poNumber` (plain string, e.g. "PO-1042") as the value that gets
+   sent as `customerPoNumber` in the existing POST /assemblies / PATCH /assemblies/:id request
+   bodies -- no new field name, this is the exact field the backend already accepts and stores
+   as-is (unvalidated, no FK) -- so no backend change is needed for the happy path.
+4. Fail-soft handling: if the GET call 403s (CRM module not enabled for this company) or errors
+   for any other reason, don't block the checkbox or the rest of the modal -- fall back to a
+   plain free-text input for the PO reference (still mapped to the same `customerPoNumber` field)
+   so manufacturing can still record a reference by hand even without CRM enabled.
+5. Unchecking the box should clear whatever was selected/typed (send `customerPoNumber: null` on
+   submit, matching today's behavior for assemblies with no PO).
+
+Do not change anything about POST /assemblies' actual request shape beyond this `customerPoNumber`
+string, and do not add any new backend endpoint -- GET /crm/customer-purchase-orders already
+returns everything this dropdown needs.
+```
+
+### How to test
+
+1. Confirm `crm` module is enabled for the company (Cajo) in masteradmin -- if it isn't, turn it
+   on first; this dropdown fetch will 403 until it is.
+2. Create an open customer PO (CRM module) with a line referencing the same BOM you're about to
+   build an assembly from.
+3. Open Create Assembly, select that BOM, tick "This assembly is for a Purchase Order" -- confirm
+   the dropdown now appears and lists that PO (with customer name and needed/fulfilled quantity).
+4. Create the assembly with that PO selected -- confirm `GET /assemblies/:id` shows the correct
+   `customerPoNumber` string back.
+5. Untick the box before submitting -- confirm `customerPoNumber` is sent as `null`/omitted.
+6. Select a BOM with zero matching open customer POs -- confirm the dropdown shows a clear
+   "no matching POs" message instead of appearing empty/broken.

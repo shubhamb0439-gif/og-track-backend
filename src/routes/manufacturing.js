@@ -1,10 +1,70 @@
 const express = require('express');
 const router = express.Router();
 const { recomputeItemStock, consumeStockFIFO, createLot, distributeConsumptionAcrossUnits } = require('../utils/stockLots');
+const { parsePendingDetails, mapAssembly } = require('../utils/mfgAssemblyMap');
 
 async function nextSerialUnitNumber(db, itemId) {
   const last = await db('inv_purchase_serial_units').where({ item_id: itemId }).orderBy('unit_number', 'desc').first();
   return last ? last.unit_number + 1 : 1;
+}
+
+// Batched enrichment for a set of mfg_assembly_purchase_links rows (which may
+// belong to several different assemblies at once — see GET /assemblies below)
+// into the shape the frontend actually wants: real PO number/vendor/status,
+// the linked component's name, and that component's current received
+// quantity on that PO (so the frontend can show "3 of 5 received" without a
+// second round trip). Carries `assemblyId` on each entry so a multi-assembly
+// caller can group by it afterward; single-assembly callers just strip it.
+// A link whose purchase has since been deleted is silently skipped — the
+// link row itself is kept for history (per spec), there's just nothing left
+// to render for it here.
+async function enrichPurchaseLinks(db, links) {
+  if (!links.length) return [];
+  const purchaseIds = [...new Set(links.map((l) => l.purchase_id))];
+  const purchases = await db('inv_purchases').whereIn('id', purchaseIds);
+  const purchaseById = new Map(purchases.map((p) => [p.id, p]));
+  const vendorIds = [...new Set(purchases.map((p) => p.vendor_id).filter(Boolean))];
+  const vendors = vendorIds.length ? await db('inv_vendors').whereIn('id', vendorIds) : [];
+  const vendorNameById = new Map(vendors.map((v) => [v.id, v.name]));
+  const purchaseItems = purchaseIds.length ? await db('inv_purchase_items').whereIn('purchase_id', purchaseIds) : [];
+  const componentItemIds = [...new Set(links.map((l) => l.component_item_id).filter(Boolean))];
+  const componentItems = componentItemIds.length ? await db('inv_items').whereIn('id', componentItemIds) : [];
+  const componentNameById = new Map(componentItems.map((i) => [i.id, i.name]));
+
+  const result = [];
+  for (const l of links) {
+    const purchase = purchaseById.get(l.purchase_id);
+    if (!purchase) continue;
+    let quantityReceived = null;
+    if (l.component_item_id) {
+      const line = purchaseItems.find((pi) => pi.purchase_id === l.purchase_id && pi.item_id === l.component_item_id);
+      quantityReceived = line ? Number(line.quantity_received || 0) : null;
+    }
+    result.push({
+      linkId: l.id, assemblyId: l.assembly_id, purchaseId: purchase.id, poNumber: purchase.po_number,
+      vendorName: vendorNameById.get(purchase.vendor_id) || null,
+      status: purchase.status,
+      componentItemId: l.component_item_id,
+      componentName: l.component_item_id ? (componentNameById.get(l.component_item_id) || l.component_item_id) : null,
+      quantityLinked: l.quantity != null ? Number(l.quantity) : null,
+      quantityReceived,
+    });
+  }
+  return result;
+}
+
+// Mirrors routes/inventory.js's own mapPurchase exactly — duplicated rather
+// than imported across route files (same precedent as this file's existing
+// partial 'inv:item_updated' emits) so a purchase-link change here can emit
+// the real 'inv:purchase_updated' shape the Purchases page already expects.
+function mapPurchaseForSocket(r) {
+  return r && {
+    id: r.id, poNumber: r.po_number, vendorId: r.vendor_id, status: r.status,
+    orderDate: r.order_date, expectedDate: r.expected_date,
+    receivedDate: r.received_date, invoiceNumber: r.invoice_number,
+    currency: r.currency, notes: r.notes, createdBy: r.created_by,
+    createdAt: r.created_at, updatedAt: r.updated_at,
+  };
 }
 
 // ── Row mappers ────────────────────────────────────────────────────────────────
@@ -15,31 +75,6 @@ const mapBom = (r) => r && ({
 const mapBomLine = (r) => r && ({
   id: r.id, bomId: r.bom_id, componentItemId: r.component_item_id,
   quantityPerUnit: Number(r.quantity_per_unit),
-});
-function parsePendingDetails(raw) {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw);
-    return {
-      serialNumbers: Array.isArray(parsed.serialNumbers) ? parsed.serialNumbers : [],
-      componentSerials: parsed.componentSerials && typeof parsed.componentSerials === 'object' ? parsed.componentSerials : {},
-    };
-  } catch {
-    return null;
-  }
-}
-
-const mapAssembly = (r) => r && ({
-  id: r.id, assemblyNumber: r.assembly_number, name: r.name,
-  bomId: r.bom_id, productItemId: r.product_item_id,
-  quantityBuilt: Number(r.quantity_built),
-  unitCost: r.unit_cost != null ? Number(r.unit_cost) : null,
-  totalCost: r.total_cost != null ? Number(r.total_cost) : null,
-  customerPoNumber: r.customer_po_number,
-  status: r.status, notes: r.notes,
-  pendingDetails: parsePendingDetails(r.pending_details),
-  builtAt: r.built_at || null,
-  createdBy: r.created_by, createdAt: r.created_at, updatedAt: r.updated_at,
 });
 const mapAssemblyUnit = (r) => r && ({
   id: r.id, assemblyId: r.assembly_id, unitNumber: r.unit_number,
@@ -443,11 +478,28 @@ router.get('/assemblies', async (req, res) => {
       }
     }
 
+    // Batched linked-purchases lookup for every on_hold row — ONE set of
+    // queries for every link across every on-hold assembly, not one per
+    // assembly (same batching discipline as the shortage calc above).
+    const linkedPurchasesByAssembly = new Map();
+    if (onHoldRows.length) {
+      const onHoldIds = onHoldRows.map((r) => r.id);
+      const links = await req.db('mfg_assembly_purchase_links').whereIn('assembly_id', onHoldIds);
+      const enriched = await enrichPurchaseLinks(req.db, links);
+      for (const entry of enriched) {
+        if (!linkedPurchasesByAssembly.has(entry.assemblyId)) linkedPurchasesByAssembly.set(entry.assemblyId, []);
+        linkedPurchasesByAssembly.get(entry.assemblyId).push(entry);
+      }
+    }
+
     res.json(rows.map((r) => {
       const mapped = mapAssembly(r);
-      if (r.status !== 'on_hold') return { ...mapped, shortages: null, readyToBuild: null };
+      if (r.status !== 'on_hold') return { ...mapped, shortages: null, readyToBuild: null, linkedPurchases: null };
       const shortages = shortagesByAssembly.get(r.id) || [];
-      return { ...mapped, shortages, readyToBuild: shortages.length === 0 };
+      return {
+        ...mapped, shortages, readyToBuild: shortages.length === 0,
+        linkedPurchases: (linkedPurchasesByAssembly.get(r.id) || []).map(({ assemblyId, ...rest }) => rest),
+      };
     }));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -582,7 +634,12 @@ router.get('/assemblies/:id', async (req, res) => {
       readyToBuild = shortages.length === 0;
     }
 
-    res.json({ ...mapAssembly(asm), units: unitsWithComponents, items: itemsEnriched, componentsUsed, shortages, readyToBuild });
+    // Linked purchases are shown regardless of status — kept for history once
+    // an on-hold assembly is built or reversed, per spec.
+    const links = await req.db('mfg_assembly_purchase_links').where({ assembly_id: asm.id });
+    const linkedPurchases = (await enrichPurchaseLinks(req.db, links)).map(({ assemblyId, ...rest }) => rest);
+
+    res.json({ ...mapAssembly(asm), units: unitsWithComponents, items: itemsEnriched, componentsUsed, shortages, readyToBuild, linkedPurchases });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1056,6 +1113,71 @@ router.delete('/assemblies/:id', async (req, res) => {
     await req.db('mfg_assemblies').where({ id: req.params.id }).delete();
     req.io.to(req.company.slug).emit('mfg:assembly_deleted', { id: req.params.id });
     res.json({ success: true });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// POST /api/:slug/manufacturing/assemblies/:id/purchase-links — link an
+// EXISTING purchase order to an on-hold assembly (tracking only — see
+// enrichPurchaseLinks above; this never affects readyToBuild, which always
+// depends on actual current stock). Body: { purchaseId, componentItemId?,
+// quantity? }.
+router.post('/assemblies/:id/purchase-links', async (req, res) => {
+  try {
+    const asm = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
+    if (!asm) return res.status(404).json({ error: 'Assembly not found' });
+    if (asm.status !== 'on_hold') {
+      return res.status(400).json({ error: 'Only an on-hold assembly can be linked to a purchase.' });
+    }
+
+    const { purchaseId, componentItemId, quantity } = req.body;
+    if (!purchaseId) return res.status(400).json({ error: 'purchaseId is required' });
+    const purchase = await req.db('inv_purchases').where({ id: purchaseId }).first();
+    if (!purchase) return res.status(400).json({ error: 'Purchase not found' });
+
+    if (componentItemId) {
+      const line = await req.db('inv_purchase_items').where({ purchase_id: purchaseId, item_id: componentItemId }).first();
+      if (!line) return res.status(400).json({ error: "componentItemId is not one of this purchase's line items." });
+    }
+
+    const id = 'mapl_' + Date.now() + Math.random().toString(36).slice(2, 6);
+    await req.db('mfg_assembly_purchase_links').insert({
+      id, assembly_id: asm.id, purchase_id: purchaseId,
+      component_item_id: componentItemId || null,
+      quantity: quantity != null ? Number(quantity) : null,
+      created_by: req.user?.userId || null,
+    });
+
+    const savedAssembly = await req.db('mfg_assemblies').where({ id: asm.id }).first();
+    const links = await req.db('mfg_assembly_purchase_links').where({ assembly_id: asm.id });
+    const linkedPurchases = (await enrichPurchaseLinks(req.db, links)).map(({ assemblyId, ...rest }) => rest);
+
+    req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(savedAssembly));
+    req.io.to(req.company.slug).emit('inv:purchase_updated', mapPurchaseForSocket(purchase));
+    res.json({ ...mapAssembly(savedAssembly), linkedPurchases });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// DELETE /api/:slug/manufacturing/assemblies/:id/purchase-links/:linkId —
+// unlink. Not restricted to on_hold: a link is history once an assembly is
+// built or reversed, and removing a wrong/stale link afterward is still
+// legitimate housekeeping.
+router.delete('/assemblies/:id/purchase-links/:linkId', async (req, res) => {
+  try {
+    const asm = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
+    if (!asm) return res.status(404).json({ error: 'Assembly not found' });
+    const link = await req.db('mfg_assembly_purchase_links').where({ id: req.params.linkId, assembly_id: req.params.id }).first();
+    if (!link) return res.status(404).json({ error: 'Link not found' });
+
+    await req.db('mfg_assembly_purchase_links').where({ id: req.params.linkId }).delete();
+
+    const savedAssembly = await req.db('mfg_assemblies').where({ id: asm.id }).first();
+    const links = await req.db('mfg_assembly_purchase_links').where({ assembly_id: asm.id });
+    const linkedPurchases = (await enrichPurchaseLinks(req.db, links)).map(({ assemblyId, ...rest }) => rest);
+
+    req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(savedAssembly));
+    const purchase = await req.db('inv_purchases').where({ id: link.purchase_id }).first();
+    if (purchase) req.io.to(req.company.slug).emit('inv:purchase_updated', mapPurchaseForSocket(purchase));
+    res.json({ ...mapAssembly(savedAssembly), linkedPurchases });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 

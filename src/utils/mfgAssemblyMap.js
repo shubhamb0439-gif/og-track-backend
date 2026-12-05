@@ -1,0 +1,32 @@
+// Shared row-mapper for dbo.mfg_assemblies, used by both routes/manufacturing.js
+// (the canonical owner) and routes/inventory.js (which needs to emit the exact
+// same 'mfg:assembly_updated' socket shape when a purchase-link changes an
+// on-hold assembly's linked-purchases, without duplicating/drifting from the
+// real mapper).
+function parsePendingDetails(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return {
+      serialNumbers: Array.isArray(parsed.serialNumbers) ? parsed.serialNumbers : [],
+      componentSerials: parsed.componentSerials && typeof parsed.componentSerials === 'object' ? parsed.componentSerials : {},
+    };
+  } catch {
+    return null;
+  }
+}
+
+const mapAssembly = (r) => r && ({
+  id: r.id, assemblyNumber: r.assembly_number, name: r.name,
+  bomId: r.bom_id, productItemId: r.product_item_id,
+  quantityBuilt: Number(r.quantity_built),
+  unitCost: r.unit_cost != null ? Number(r.unit_cost) : null,
+  totalCost: r.total_cost != null ? Number(r.total_cost) : null,
+  customerPoNumber: r.customer_po_number,
+  status: r.status, notes: r.notes,
+  pendingDetails: parsePendingDetails(r.pending_details),
+  builtAt: r.built_at || null,
+  createdBy: r.created_by, createdAt: r.created_at, updatedAt: r.updated_at,
+});
+
+module.exports = { parsePendingDetails, mapAssembly };
