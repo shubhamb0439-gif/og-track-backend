@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { recomputeItemStock, consumeStockFIFO, createLot } = require('../utils/stockLots');
 const { getHistoricalRate, getLatestRate, BASE_CURRENCY } = require('../utils/currencyConvert');
-const { mapAssembly } = require('../utils/mfgAssemblyMap');
+const { mapAssembly, parsePendingDetails } = require('../utils/mfgAssemblyMap');
 
 // ── Row mappers ────────────────────────────────────────────────────────────────
 const mapVendor = (r) => r && ({
@@ -71,17 +71,30 @@ async function computeReadyToBuildMap(db, onHoldAssemblies) {
   const map = new Map();
   if (!onHoldAssemblies.length) return map;
   const bomIds = [...new Set(onHoldAssemblies.map((a) => a.bom_id).filter(Boolean))];
-  const allLines = bomIds.length ? await db('mfg_bom_lines').whereIn('bom_id', bomIds) : [];
+  const allBomLines = bomIds.length ? await db('mfg_bom_lines').whereIn('bom_id', bomIds) : [];
   const linesByBom = new Map();
-  for (const l of allLines) {
+  for (const l of allBomLines) {
     if (!linesByBom.has(l.bom_id)) linesByBom.set(l.bom_id, []);
     linesByBom.get(l.bom_id).push(l);
   }
-  const componentItemIds = [...new Set(allLines.map((l) => l.component_item_id))];
+  // Per-assembly effective lines: this assembly's own edited component list
+  // (componentOverrides, recorded on POST /manufacturing/assemblies — see
+  // mfgAssemblyMap.js's parsePendingDetails) if it has one, else its BOM's
+  // lines — same precedence routes/manufacturing.js's own build/shortage
+  // logic uses, so "readyToBuild" here stays consistent with that page.
+  const linesByAssembly = new Map();
+  for (const asm of onHoldAssemblies) {
+    const pending = parsePendingDetails(asm.pending_details);
+    const lines = pending?.componentOverrides?.length
+      ? pending.componentOverrides.map((o) => ({ component_item_id: o.componentItemId, quantity_per_unit: Number(o.quantityPerUnit) }))
+      : (linesByBom.get(asm.bom_id) || []);
+    linesByAssembly.set(asm.id, lines);
+  }
+  const componentItemIds = [...new Set([...linesByAssembly.values()].flat().map((l) => l.component_item_id))];
   const items = componentItemIds.length ? await db('inv_items').whereIn('id', componentItemIds) : [];
   const itemById = new Map(items.map((i) => [i.id, i]));
   for (const asm of onHoldAssemblies) {
-    const lines = linesByBom.get(asm.bom_id) || [];
+    const lines = linesByAssembly.get(asm.id) || [];
     let ready = true;
     for (const line of lines) {
       const item = itemById.get(line.component_item_id);

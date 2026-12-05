@@ -10,6 +10,12 @@ function parsePendingDetails(raw) {
     return {
       serialNumbers: Array.isArray(parsed.serialNumbers) ? parsed.serialNumbers : [],
       componentSerials: parsed.componentSerials && typeof parsed.componentSerials === 'object' ? parsed.componentSerials : {},
+      // Set only when this specific assembly's component list was edited away
+      // from its BOM's own lines at creation time (components added/removed/
+      // requantified just for this build — see POST /assemblies'
+      // `componentOverrides`). Empty/absent means "use the BOM's lines
+      // as-is", same as before this feature existed.
+      componentOverrides: Array.isArray(parsed.componentOverrides) ? parsed.componentOverrides : [],
     };
   } catch {
     return null;

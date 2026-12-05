@@ -371,64 +371,124 @@ router.get('/boms/:id/check', async (req, res) => {
 
 // ── Assemblies ────────────────────────────────────────────────────────────────
 
+// Shared by GET /boms/:id/vendor-check (a BOM's saved lines) and
+// POST /components/vendor-check (an ad-hoc list — see resolveComponentOverrides
+// below) — same per-component vendor/lot breakdown either way.
+// vendors[].sufficient describes ONLY that one vendor's own lot(s) —
+// informational, e.g. "prefer sourcing this build from Vendor A's batch." It
+// is NOT whether the build can proceed; a component can be fully available
+// by pooling several vendors' partial lots even when no single one covers it
+// alone. `sufficient` at the top level (based on totalAvailable, matching
+// what POST /assemblies actually enforces) is the one that answers that —
+// this endpoint used to also expose anyVendorSufficient (single-vendor
+// coverage) at the top level, which invited exactly that confusion and has
+// been removed.
+async function computeVendorCheckResults(db, lines, quantity) {
+  const results = [];
+  for (const line of lines) {
+    const item = await db('inv_items').where({ id: line.component_item_id }).first();
+    const required = Number(line.quantity_per_unit) * quantity;
+    const lots = await db('inv_stock_lots')
+      .where({ item_id: line.component_item_id })
+      .andWhere('quantity_remaining', '>', 0);
+    const byVendor = {};
+    for (const lot of lots) {
+      const key = lot.vendor_id || '__unassigned__';
+      byVendor[key] = (byVendor[key] || 0) + Number(lot.quantity_remaining);
+    }
+    const vendorRows = await db('inv_vendors').whereIn('id', Object.keys(byVendor).filter(k => k !== '__unassigned__'));
+    const vendorName = (id) => vendorRows.find(v => v.id === id)?.name;
+    const vendors = Object.entries(byVendor).map(([vendorId, available]) => ({
+      vendorId: vendorId === '__unassigned__' ? null : vendorId,
+      vendorName: vendorId === '__unassigned__' ? 'Unassigned stock' : (vendorName(vendorId) || 'Unknown vendor'),
+      available, sufficient: available >= required,
+    })).sort((a, b) => b.available - a.available);
+    const totalAvailable = Number(item?.stock || 0);
+    results.push({
+      componentItemId: line.component_item_id,
+      componentName: item?.name || 'Unknown',
+      required,
+      totalAvailable,
+      sufficient: totalAvailable >= required,
+      vendors,
+    });
+  }
+  return { quantity, canBuild: results.every((r) => r.sufficient), lines: results };
+}
+
+// Validates and normalizes an ad-hoc component list for ONE assembly build —
+// lets a build use a DIFFERENT set of components/quantities than its BOM's
+// own lines (added, removed, or requantified just for this batch — see
+// POST /assemblies's `componentOverrides`), without ever touching the BOM
+// itself. Returns { lines } (component_item_id/quantity_per_unit shape,
+// matching mfg_bom_lines rows) on success, or { error } on a validation
+// problem. `rawOverrides` is the request-body shape:
+// [{ componentItemId, quantityPerUnit }, ...].
+async function resolveComponentOverrides(db, rawOverrides) {
+  const seen = new Set();
+  const lines = [];
+  for (const line of rawOverrides) {
+    if (!line || !line.componentItemId) return { error: 'Each component needs a componentItemId' };
+    const qty = Number(line.quantityPerUnit);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      return { error: `Component ${line.componentItemId} needs a positive quantityPerUnit` };
+    }
+    if (seen.has(line.componentItemId)) {
+      return { error: 'The same component appears twice in the list — combine them into one line instead.' };
+    }
+    seen.add(line.componentItemId);
+    const item = await db('inv_items').where({ id: line.componentItemId }).first();
+    if (!item) return { error: `Component item not found: ${line.componentItemId}` };
+    lines.push({ component_item_id: line.componentItemId, quantity_per_unit: qty });
+  }
+  return { lines };
+}
+
+// Reads this assembly's own edited component list (see POST /assemblies'
+// componentOverrides), if it recorded one, else falls back to the lines
+// passed in (typically the BOM's current lines) — the same precedence
+// POST /assemblies/:id/build uses when actually consuming stock.
+function linesForOnHoldAssembly(asm, fallbackLines) {
+  const pending = parsePendingDetails(asm.pending_details);
+  if (pending?.componentOverrides?.length) {
+    return pending.componentOverrides.map((o) => ({
+      component_item_id: o.componentItemId, quantity_per_unit: Number(o.quantityPerUnit),
+    }));
+  }
+  return fallbackLines || [];
+}
+
 // GET /api/:slug/manufacturing/boms/:id/vendor-check?quantity=N
 // Per-component breakdown of which vendors currently have lot stock remaining
 // — informational only (which vendor's batch this build would draw from),
 // NOT a gate on whether the build can proceed. Consumption itself stays
 // FIFO-pooled across ALL vendors' lots regardless of any single one's
 // coverage (see POST /assemblies below); this endpoint doesn't change that.
-// The line-level `sufficient`/top-level `canBuild` fields (based on
-// totalAvailable, the same pooled total POST /assemblies actually enforces)
-// are the ones that answer "can this be built" — each vendor's own
-// `sufficient` flag inside `vendors[]` describes only that one vendor's
-// lots and must never be used to gate the build (that was the bug: the
-// frontend's "Vendor Source" picker was requiring ONE vendor to cover the
-// whole line, when the real requirement only needs the pooled total to).
 router.get('/boms/:id/vendor-check', async (req, res) => {
   try {
     const bom = await req.db('mfg_boms').where({ id: req.params.id }).first();
     if (!bom) return res.status(404).json({ error: 'BOM not found' });
     const quantity = Number(req.query.quantity || 1);
     const lines = await req.db('mfg_bom_lines').where({ bom_id: req.params.id });
-    const results = [];
-    for (const line of lines) {
-      const item = await req.db('inv_items').where({ id: line.component_item_id }).first();
-      const required = Number(line.quantity_per_unit) * quantity;
-      const lots = await req.db('inv_stock_lots')
-        .where({ item_id: line.component_item_id })
-        .andWhere('quantity_remaining', '>', 0);
-      const byVendor = {};
-      for (const lot of lots) {
-        const key = lot.vendor_id || '__unassigned__';
-        byVendor[key] = (byVendor[key] || 0) + Number(lot.quantity_remaining);
-      }
-      const vendorRows = await req.db('inv_vendors').whereIn('id', Object.keys(byVendor).filter(k => k !== '__unassigned__'));
-      const vendorName = (id) => vendorRows.find(v => v.id === id)?.name;
-      // vendors[].sufficient describes ONLY that one vendor's own lot(s) —
-      // informational, e.g. "prefer sourcing this build from Vendor A's
-      // batch." It is NOT whether the build can proceed; a component can be
-      // fully available by pooling several vendors' partial lots even when
-      // no single one covers it alone. `sufficient` at the top level (based
-      // on totalAvailable, matching what POST /assemblies actually enforces)
-      // is the one that answers that — this endpoint used to also expose
-      // anyVendorSufficient (single-vendor coverage) at the top level, which
-      // invited exactly that confusion and has been removed.
-      const vendors = Object.entries(byVendor).map(([vendorId, available]) => ({
-        vendorId: vendorId === '__unassigned__' ? null : vendorId,
-        vendorName: vendorId === '__unassigned__' ? 'Unassigned stock' : (vendorName(vendorId) || 'Unknown vendor'),
-        available, sufficient: available >= required,
-      })).sort((a, b) => b.available - a.available);
-      const totalAvailable = Number(item?.stock || 0);
-      results.push({
-        componentItemId: line.component_item_id,
-        componentName: item?.name || 'Unknown',
-        required,
-        totalAvailable,
-        sufficient: totalAvailable >= required,
-        vendors,
-      });
-    }
-    res.json({ quantity, canBuild: results.every((r) => r.sufficient), lines: results });
+    res.json(await computeVendorCheckResults(req.db, lines, quantity));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// POST /api/:slug/manufacturing/components/vendor-check
+// Same shape/logic as GET /boms/:id/vendor-check above, but for an AD-HOC
+// component list instead of a BOM's saved lines — lets the Create Assembly
+// screen preview "will draw from" / shortages live while a component is
+// being added, removed, or requantified for this one build (see
+// POST /assemblies's componentOverrides), before anything is submitted.
+// Body: { lines: [{ componentItemId, quantityPerUnit }], quantity }
+router.post('/components/vendor-check', async (req, res) => {
+  try {
+    const quantity = Number(req.body.quantity || 1);
+    const rawLines = Array.isArray(req.body.lines) ? req.body.lines : [];
+    if (!rawLines.length) return res.status(400).json({ error: 'At least one component line is required' });
+    const resolved = await resolveComponentOverrides(req.db, rawLines);
+    if (resolved.error) return res.status(400).json({ error: resolved.error });
+    res.json(await computeVendorCheckResults(req.db, resolved.lines, quantity));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -450,18 +510,24 @@ router.get('/assemblies', async (req, res) => {
     const shortagesByAssembly = new Map();
     if (onHoldRows.length) {
       const bomIds = [...new Set(onHoldRows.map(r => r.bom_id).filter(Boolean))];
-      const allLines = bomIds.length ? await req.db('mfg_bom_lines').whereIn('bom_id', bomIds) : [];
+      const allBomLines = bomIds.length ? await req.db('mfg_bom_lines').whereIn('bom_id', bomIds) : [];
       const linesByBom = new Map();
-      for (const l of allLines) {
+      for (const l of allBomLines) {
         if (!linesByBom.has(l.bom_id)) linesByBom.set(l.bom_id, []);
         linesByBom.get(l.bom_id).push(l);
       }
-      const componentItemIds = [...new Set(allLines.map(l => l.component_item_id))];
+      // Per-row effective lines: this assembly's own edited component list
+      // (componentOverrides) if it recorded one, else its BOM's lines — same
+      // precedence POST /assemblies/:id/build uses.
+      const linesByAssembly = new Map();
+      for (const r of onHoldRows) linesByAssembly.set(r.id, linesForOnHoldAssembly(r, linesByBom.get(r.bom_id)));
+
+      const componentItemIds = [...new Set([...linesByAssembly.values()].flat().map(l => l.component_item_id))];
       const items = componentItemIds.length ? await req.db('inv_items').whereIn('id', componentItemIds) : [];
       const itemById = new Map(items.map(i => [i.id, i]));
 
       for (const r of onHoldRows) {
-        const lines = linesByBom.get(r.bom_id) || [];
+        const lines = linesByAssembly.get(r.id) || [];
         const shortages = [];
         for (const line of lines) {
           const item = itemById.get(line.component_item_id);
@@ -514,13 +580,18 @@ router.get('/assemblies/shortages', async (req, res) => {
     const onHold = await req.db('mfg_assemblies').where({ status: 'on_hold' });
     if (!onHold.length) return res.json({ items: [] });
     const bomIds = [...new Set(onHold.map(a => a.bom_id).filter(Boolean))];
-    const allLines = bomIds.length ? await req.db('mfg_bom_lines').whereIn('bom_id', bomIds) : [];
+    const allBomLines = bomIds.length ? await req.db('mfg_bom_lines').whereIn('bom_id', bomIds) : [];
     const linesByBom = new Map();
-    for (const l of allLines) {
+    for (const l of allBomLines) {
       if (!linesByBom.has(l.bom_id)) linesByBom.set(l.bom_id, []);
       linesByBom.get(l.bom_id).push(l);
     }
-    const componentItemIds = [...new Set(allLines.map(l => l.component_item_id))];
+    // Per-row effective lines: this assembly's own edited component list
+    // (componentOverrides) if it recorded one, else its BOM's lines.
+    const linesByAssembly = new Map();
+    for (const asm of onHold) linesByAssembly.set(asm.id, linesForOnHoldAssembly(asm, linesByBom.get(asm.bom_id)));
+
+    const componentItemIds = [...new Set([...linesByAssembly.values()].flat().map(l => l.component_item_id))];
     const items = componentItemIds.length ? await req.db('inv_items').whereIn('id', componentItemIds) : [];
     const itemById = new Map(items.map(i => [i.id, i]));
 
@@ -531,7 +602,7 @@ router.get('/assemblies/shortages', async (req, res) => {
     // need to buy" actually means for someone restocking.
     const missingByItem = new Map();
     for (const asm of onHold) {
-      const lines = linesByBom.get(asm.bom_id) || [];
+      const lines = linesByAssembly.get(asm.id) || [];
       for (const line of lines) {
         const item = itemById.get(line.component_item_id);
         const required = Number(line.quantity_per_unit) * Number(asm.quantity_built);
@@ -629,7 +700,8 @@ router.get('/assemblies/:id', async (req, res) => {
     let shortages = null;
     let readyToBuild = null;
     if (asm.status === 'on_hold') {
-      const lines = await req.db('mfg_bom_lines').where({ bom_id: asm.bom_id });
+      const bomLines = await req.db('mfg_bom_lines').where({ bom_id: asm.bom_id });
+      const lines = linesForOnHoldAssembly(asm, bomLines);
       ({ shortages } = await buildRequirementsAndShortages(req.db, lines, asm.quantity_built));
       readyToBuild = shortages.length === 0;
     }
@@ -956,15 +1028,31 @@ function nextAssemblyNumber(lastAsm) {
 // the assembly as status 'on_hold' (no stock touched at all) instead of
 // rejecting with a 400. Response always includes `shortages` (empty array
 // when stock was sufficient).
+// Body also gains: componentOverrides?: [{ componentItemId, quantityPerUnit }]
+// — lets THIS ONE build use a different component list than its BOM's own
+// lines (added, removed, or requantified just for this batch) without
+// touching the BOM itself. Omit/leave out to build with the BOM's lines
+// exactly as before this feature existed. When given, it must be a
+// non-empty array — every line in it replaces the BOM's lines entirely,
+// it does not merge with them.
 router.post('/assemblies', async (req, res) => {
   try {
-    const { bomId, quantityBuilt, name, customerPoNumber, notes, serialNumbers, componentSerials, allowOnHold } = req.body;
+    const { bomId, quantityBuilt, name, customerPoNumber, notes, serialNumbers, componentSerials, allowOnHold, componentOverrides } = req.body;
     if (!bomId || !quantityBuilt || Number(quantityBuilt) <= 0) {
       return res.status(400).json({ error: 'bomId and a positive quantityBuilt are required' });
     }
     const bom = await req.db('mfg_boms').where({ id: bomId }).first();
     if (!bom) return res.status(400).json({ error: 'BOM not found' });
-    const lines = await req.db('mfg_bom_lines').where({ bom_id: bomId });
+
+    const hasOverrides = Array.isArray(componentOverrides) && componentOverrides.length > 0;
+    let lines;
+    if (hasOverrides) {
+      const resolved = await resolveComponentOverrides(req.db, componentOverrides);
+      if (resolved.error) return res.status(400).json({ error: resolved.error });
+      lines = resolved.lines;
+    } else {
+      lines = await req.db('mfg_bom_lines').where({ bom_id: bomId });
+    }
     if (!lines.length) return res.status(400).json({ error: 'This BOM has no component lines' });
 
     const serialError = await validateAssemblySerials(req, serialNumbers, componentSerials);
@@ -992,7 +1080,10 @@ router.post('/assemblies', async (req, res) => {
         unit_cost: null, total_cost: null,
         customer_po_number: customerPoNumber || null,
         status: 'on_hold', notes: notes || null,
-        pending_details: JSON.stringify({ serialNumbers: serialNumbers || [], componentSerials: componentSerials || {} }),
+        pending_details: JSON.stringify({
+          serialNumbers: serialNumbers || [], componentSerials: componentSerials || {},
+          componentOverrides: hasOverrides ? componentOverrides : [],
+        }),
         created_by: req.user?.userId || null,
       });
       const savedAssembly = await req.db('mfg_assemblies').where({ id: assemblyId }).first();
@@ -1053,7 +1144,13 @@ router.post('/assemblies/:id/build', async (req, res) => {
 
     const bom = await req.db('mfg_boms').where({ id: asm.bom_id }).first();
     if (!bom) return res.status(400).json({ error: 'This assembly\'s BOM no longer exists — it cannot be built.' });
-    const lines = await req.db('mfg_bom_lines').where({ bom_id: asm.bom_id });
+
+    // Use the exact component list this build was CREATED with (the BOM's
+    // lines, or this assembly's own edited list — see POST /assemblies'
+    // componentOverrides) rather than the BOM's CURRENT lines, which may
+    // have changed since this assembly was put on hold.
+    const bomLines = await req.db('mfg_bom_lines').where({ bom_id: asm.bom_id });
+    const lines = linesForOnHoldAssembly(asm, bomLines);
     const { requirements, shortages } = await buildRequirementsAndShortages(req.db, lines, asm.quantity_built);
     if (shortages.length) {
       const shortfallText = shortages.map(s => `${s.componentName}: need ${s.required}, have ${s.available}`).join('; ');

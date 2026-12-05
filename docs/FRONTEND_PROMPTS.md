@@ -4237,3 +4237,144 @@ returns everything this dropdown needs.
 5. Untick the box before submitting -- confirm `customerPoNumber` is sent as `null`/omitted.
 6. Select a BOM with zero matching open customer POs -- confirm the dropdown shows a clear
    "no matching POs" message instead of appearing empty/broken.
+
+---
+
+## 72. Create Assembly — edit the component list (add/remove components) + a search bar
+
+**Status: backend built and tested (79/80 tests pass, 1 pre-existing skip). Needs no SQL —
+reuses the existing `pending_details` JSON column, no schema change.** Today the Create
+Assembly screen's "Required Components & Stock Sources" list (the "WILL DRAW FROM" section
+shown in the screenshot) is a fixed, read-only reflection of the selected BOM's own lines —
+there's no way to add a component the BOM doesn't have, remove one it does, or change a
+quantity, just for this one batch. This adds exactly that, WITHOUT ever touching the BOM
+itself (the master recipe stays exactly as it was before and after) — it's a one-off override
+for this one build only.
+
+**How it works, conceptually:** `POST /assemblies` already derives its component requirements
+purely from `mfg_bom_lines` for the selected BOM. It now ALSO accepts an optional
+`componentOverrides` array — when present, it REPLACES the BOM's lines entirely for this one
+build (not a merge/patch of individual lines). The actual components consumed, recorded per
+assembly in `mfg_assembly_items`, always reflect whatever was *actually* used — so every
+existing traceability/history view (componentsUsed, per-unit component trace) already shows
+the real, edited list with zero further changes needed there. For an **on-hold** assembly (not
+enough stock yet), the override is saved in `pending_details` alongside the existing serial
+data, and `POST /assemblies/:id/build` (the "build it now that stock arrived" action) replays
+with that SAME saved override, not the BOM's current lines — so an edit made at creation time
+survives all the way through to the eventual build.
+
+### New/changed request shapes
+
+**1. `POST /api/:slug/manufacturing/assemblies`** gains an optional field:
+```
+POST /api/:slug/manufacturing/assemblies
+{
+  bomId, quantityBuilt, name, customerPoNumber, notes, serialNumbers, componentSerials,
+  allowOnHold,
+  componentOverrides: [                 // NEW, optional
+    { componentItemId: "item_123", quantityPerUnit: 2 },
+    { componentItemId: "item_456", quantityPerUnit: 1 }
+  ]
+}
+```
+- Omit this field entirely (or send an empty array) to build with the BOM's own lines exactly
+  as today — fully backward compatible, no behavior change for any existing caller.
+- When given, it must be a **non-empty** array and it REPLACES the BOM's lines wholesale for
+  this build — if you want "BOM's lines, but with one extra item," start from the BOM's own
+  lines (already returned by `GET /boms/:id`) and add to that list client-side before sending
+  it, rather than sending just the new item alone.
+- Each entry needs a real `componentItemId` (validated against `inv_items` — 400 "Component
+  item not found: ..." if not) and a positive `quantityPerUnit` (400 otherwise). No duplicate
+  `componentItemId` within the array (400 "The same component appears twice in the list —
+  combine them into one line instead.").
+- Everything else about this endpoint — `allowOnHold`, the response shape, shortages, sockets
+  — is completely unchanged.
+
+**2. NEW endpoint — live availability preview for an edited (not-yet-saved) component list:**
+```
+POST /api/:slug/manufacturing/components/vendor-check
+{
+  lines: [{ componentItemId: "item_123", quantityPerUnit: 2 }, ...],
+  quantity: 5          // the assembly's quantityBuilt
+}
+```
+Same response shape as the existing `GET /boms/:id/vendor-check` (the one already powering the
+screenshot's "WILL DRAW FROM" boxes):
+```json
+{
+  "quantity": 5,
+  "canBuild": false,
+  "lines": [
+    {
+      "componentItemId": "item_123", "componentName": "Model R - Viva3088 RevA",
+      "required": 5, "totalAvailable": 0, "sufficient": false,
+      "vendors": []
+    }
+  ]
+}
+```
+Call THIS endpoint (instead of the BOM-based one) for the "Required Components & Stock
+Sources" preview the moment the user edits the list (adds/removes/requantifies a component) —
+the BOM-based endpoint only ever reflects the BOM's own saved lines, so it can't preview an
+edit that hasn't been saved anywhere yet. Validation errors (bad componentItemId, non-positive
+quantity, duplicate) come back the same way as `POST /assemblies` above, as a 400 with a plain
+`error` string.
+
+### Frontend changes
+
+```
+On the Create Assembly modal's "Required Components & Stock Sources" section:
+
+1. When a BOM is selected, seed an in-memory, EDITABLE component list from
+   GET /boms/:id (its `lines`: componentItemId, quantityPerUnit, componentItemName,
+   componentSerialTracked) -- this is the starting point, not a fixed display.
+2. Add a search bar above the list (reuse the exact same item-search pattern the BOM Builder's
+   own "+ Add Component" picker already uses against GET /api/:slug/inventory/items -- filter
+   that list client-side by item code/name as the user types, same as there). Selecting a
+   search result adds it to the in-memory list with a default quantityPerUnit of 1 (editable
+   right after adding) -- skip adding it if that componentItemId is already in the list, or
+   update the existing line's quantity instead of adding a duplicate.
+3. Add a remove (x) control per row in the list, removing that component from the in-memory
+   list. Don't allow removing the LAST remaining row -- an assembly needs at least one
+   component (show a clear inline message instead of silently no-op'ing).
+4. Let quantityPerUnit be edited inline per row (numeric input, must stay positive).
+5. On ANY change to this in-memory list (add/remove/requantify), re-fetch availability via
+   POST /api/:slug/manufacturing/components/vendor-check with the CURRENT in-memory list +
+   the assembly's quantityBuilt, and re-render the "WILL DRAW FROM" boxes from that response --
+   same rendering you already have for the BOM-based vendor-check response, just pointed at
+   this new ad-hoc endpoint whenever the list has been edited away from the BOM's own lines.
+   Debounce this call while someone is actively typing a quantity (e.g. on blur / a short
+   delay), not on every keystroke.
+6. On submit, compare the in-memory list against the original BOM lines it started from --
+   if unchanged, don't send componentOverrides at all (cleaner payload, matches today's
+   behavior exactly). If changed in ANY way (added, removed, or any quantity differs), send
+   the CURRENT FULL in-memory list as componentOverrides -- not just the lines that changed.
+7. This edited list is per-build only -- there is no "save back to the BOM" action here. If
+   someone wants to make an edit permanent, that's a separate, existing flow (editing the BOM
+   itself via PATCH /boms/:id) -- don't conflate the two in this UI.
+
+Do not change anything about serial-number entry, the "This assembly is for a Purchase Order"
+section (#71), or how the final POST /assemblies / POST /assemblies/:id/build calls work beyond
+adding this one new optional field.
+```
+
+### How to test
+
+1. Open Create Assembly, pick a BOM, confirm the component list matches the BOM's lines and a
+   search bar is available above it.
+2. Search for and add a component NOT in the BOM -- confirm it appears in the list with a
+   default quantity, and the "WILL DRAW FROM" preview updates to include it (calling the new
+   `POST /components/vendor-check`, not the BOM-based one).
+3. Remove one of the BOM's own original components -- confirm it's no longer required and the
+   preview updates accordingly. Try removing every row down to one and confirm the last one
+   can't be removed.
+4. Change a quantity -- confirm the preview's `required`/`sufficient` recompute for that line.
+5. Submit with an edited list -- confirm the created assembly's actual component usage
+   (`GET /assemblies/:id`'s `componentsUsed`) matches the edited list, not the original BOM.
+6. Put it on hold (insufficient stock + edited list), then later build it via the existing
+   "Build" action -- confirm it still uses the SAME edited list, not the BOM's current lines,
+   even if the BOM itself was changed in the meantime.
+7. Submit with the list unchanged from the BOM -- confirm the request does NOT include
+   `componentOverrides` and behaves exactly as before this feature existed.
+8. Try adding the same component twice, or a zero/negative quantity -- confirm the submit (and/or
+   the live preview call) is rejected with a clear error.
