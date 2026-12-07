@@ -107,9 +107,18 @@ router.post('/leads', async (req, res) => {
       estimated_value: estimatedValue != null ? estimatedValue : null,
       notes: notes || null, created_by: req.user?.userId || null,
     });
-    const saved = await req.db('leads').where({ id }).first();
+    let saved = await req.db('leads').where({ id }).first();
+
+    // Auto-conversion on create: a lead created as "Qualified" moves to
+    // Prospects right away, same as PATCH /leads/:id.
+    let autoConvertedProspect = null;
+    if (leadStatus === 'Qualified') {
+      autoConvertedProspect = await convertLeadToProspectInternal(req.db, req.io, req.company.slug, req.user?.userId, saved);
+      if (autoConvertedProspect) saved = await req.db('leads').where({ id }).first();
+    }
+
     req.io.to(req.company.slug).emit('crm:lead_created', mapLead(saved));
-    res.json(mapLead(saved));
+    res.json(autoConvertedProspect ? { ...mapLead(saved), autoConvertedToProspect: mapProspect(autoConvertedProspect) } : mapLead(saved));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -216,6 +225,16 @@ router.get('/prospects', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Prospect statuses accepted when a status is being set (case-insensitive;
+// the canonical spelling is saved). Existing prospects with other statuses
+// (e.g. "Qualified") stay readable; they are only checked when changed.
+const PROSPECT_STATUSES = ['Contacted', 'Demo Scheduled', 'Demo Completed', 'Proposal', 'Negotiation', 'Won', 'Lost'];
+const normalizeProspectStatus = (v) => {
+  if (typeof v !== 'string') return null;
+  const t = v.trim().replace(/\s+/g, ' ').toLowerCase();
+  return PROSPECT_STATUSES.find((s) => s.toLowerCase() === t) || null;
+};
+
 // POST /api/:slug/crm/prospects — direct creation, for when a prospect
 // starts here rather than arriving via lead conversion (the "+ Add
 // Prospect" button on the Prospects page). This route was missing entirely,
@@ -226,17 +245,31 @@ router.post('/prospects', async (req, res) => {
   try {
     const { name, company, email, phone, position, source, assignedTo, status, estimatedValue, notes } = req.body;
     if (!name) return res.status(400).json({ error: 'name is required' });
+    let prospectStatus = 'Contacted';
+    if (status !== undefined && status !== null && status !== '') {
+      prospectStatus = normalizeProspectStatus(status);
+      if (!prospectStatus) return res.status(400).json({ error: 'Invalid prospect status' });
+    }
     const id = 'prospect_' + Date.now();
     await req.db('prospects').insert({
       id, name, company: company || null, email: email || null, phone: phone || null,
       position: position || null, source: source || null,
-      assigned_to: assignedTo || null, status: status || 'Contacted',
+      assigned_to: assignedTo || null, status: prospectStatus,
       estimated_value: estimatedValue != null ? estimatedValue : null,
       notes: notes || null, created_by: req.user?.userId || null,
     });
-    const saved = await req.db('prospects').where({ id }).first();
+    let saved = await req.db('prospects').where({ id }).first();
+
+    // Auto-conversion on create: a prospect created as "Won" moves to
+    // Customers right away, same as PATCH /prospects/:id.
+    let autoConvertedCustomer = null;
+    if (prospectStatus === 'Won') {
+      autoConvertedCustomer = await convertProspectToCustomerInternal(req.db, req.io, req.company.slug, req.user?.userId, saved);
+      if (autoConvertedCustomer) saved = await req.db('prospects').where({ id }).first();
+    }
+
     req.io.to(req.company.slug).emit('crm:prospect_created', mapProspect(saved));
-    res.json(mapProspect(saved));
+    res.json(autoConvertedCustomer ? { ...mapProspect(saved), autoConvertedToCustomer: mapCustomer(autoConvertedCustomer) } : mapProspect(saved));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -274,6 +307,11 @@ router.patch('/prospects/:id', async (req, res) => {
   try {
     const b = req.body;
     const updates = { updated_at: new Date() };
+    if (b.status !== undefined) {
+      const prospectStatus = normalizeProspectStatus(b.status);
+      if (!prospectStatus) return res.status(400).json({ error: 'Invalid prospect status' });
+      updates.status = prospectStatus;
+    }
     if (b.name !== undefined) updates.name = b.name;
     if (b.company !== undefined) updates.company = b.company;
     if (b.email !== undefined) updates.email = b.email;
@@ -281,7 +319,6 @@ router.patch('/prospects/:id', async (req, res) => {
     if (b.position !== undefined) updates.position = b.position;
     if (b.source !== undefined) updates.source = b.source;
     if (b.assignedTo !== undefined) updates.assigned_to = b.assignedTo;
-    if (b.status !== undefined) updates.status = b.status;
     if (b.estimatedValue !== undefined) updates.estimated_value = b.estimatedValue;
     if (b.notes !== undefined) updates.notes = b.notes;
     await req.db('prospects').where({ id: req.params.id }).update(updates);
