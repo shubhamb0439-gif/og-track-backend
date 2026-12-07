@@ -79,15 +79,31 @@ router.get('/leads/:id', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Leads only use the statuses that come before qualification. Prospect-stage
+// statuses (Negotiation, Proposal, Won) belong on the prospect after the lead
+// is qualified. Matching is case-insensitive; the canonical spelling is saved.
+const LEAD_STATUSES = ['New', 'Contacted', 'Qualified', 'Lost'];
+const INVALID_LEAD_STATUS = 'Invalid lead status. Use Negotiation, Proposal or Won on the prospect after qualifying.';
+const normalizeLeadStatus = (v) => {
+  if (typeof v !== 'string') return null;
+  const t = v.trim().toLowerCase();
+  return LEAD_STATUSES.find((s) => s.toLowerCase() === t) || null;
+};
+
 router.post('/leads', async (req, res) => {
   try {
     const { name, company, email, phone, position, source, assignedTo, status, estimatedValue, notes } = req.body;
     if (!name) return res.status(400).json({ error: 'name is required' });
+    let leadStatus = 'New';
+    if (status !== undefined && status !== null && status !== '') {
+      leadStatus = normalizeLeadStatus(status);
+      if (!leadStatus) return res.status(400).json({ error: INVALID_LEAD_STATUS });
+    }
     const id = 'lead_' + Date.now();
     await req.db('leads').insert({
       id, name, company: company || null, email: email || null, phone: phone || null,
       position: position || null, source: source || null,
-      assigned_to: assignedTo || null, status: status || 'New',
+      assigned_to: assignedTo || null, status: leadStatus,
       estimated_value: estimatedValue != null ? estimatedValue : null,
       notes: notes || null, created_by: req.user?.userId || null,
     });
@@ -124,6 +140,11 @@ router.patch('/leads/:id', async (req, res) => {
   try {
     const b = req.body;
     const updates = { updated_at: new Date() };
+    if (b.status !== undefined) {
+      const leadStatus = normalizeLeadStatus(b.status);
+      if (!leadStatus) return res.status(400).json({ error: INVALID_LEAD_STATUS });
+      updates.status = leadStatus;
+    }
     if (b.name !== undefined) updates.name = b.name;
     if (b.company !== undefined) updates.company = b.company;
     if (b.email !== undefined) updates.email = b.email;
@@ -131,7 +152,6 @@ router.patch('/leads/:id', async (req, res) => {
     if (b.position !== undefined) updates.position = b.position;
     if (b.source !== undefined) updates.source = b.source;
     if (b.assignedTo !== undefined) updates.assigned_to = b.assignedTo;
-    if (b.status !== undefined) updates.status = b.status;
     if (b.estimatedValue !== undefined) updates.estimated_value = b.estimatedValue;
     if (b.notes !== undefined) updates.notes = b.notes;
     await req.db('leads').where({ id: req.params.id }).update(updates);
