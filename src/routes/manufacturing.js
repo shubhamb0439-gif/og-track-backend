@@ -3,6 +3,7 @@ const router = express.Router();
 const { recomputeItemStock, consumeStockFIFO, createLot, distributeConsumptionAcrossUnits } = require('../utils/stockLots');
 const { parsePendingDetails, mapAssembly, toDateOnly } = require('../utils/mfgAssemblyMap');
 const { verifyToken } = require('../utils/auth');
+const { recomputeCustomerPoStatus } = require('../utils/poFulfilment');
 
 // ── Assembly date + created-by helpers ────────────────────────────────────────
 
@@ -813,31 +814,7 @@ router.patch('/assembly-items/:id/serial', async (req, res) => {
 
     let resultId = row.id;
     await req.db.transaction(async (trx) => {
-      if (row.consumed_serial_unit_id) {
-        await trx('inv_purchase_serial_units').where({ id: row.consumed_serial_unit_id }).update({ serial_number: serialNumber });
-      } else if (Number(row.quantity) > 1) {
-        await trx('mfg_assembly_items').where({ id: row.id }).update({ quantity: Number(row.quantity) - 1 });
-        const psuId = 'psu_' + Date.now() + Math.random().toString(36).slice(2, 6);
-        await trx('inv_purchase_serial_units').insert({
-          id: psuId, item_id: row.component_item_id, lot_id: row.consumed_lot_id || null,
-          purchase_item_id: null, unit_number: await nextSerialUnitNumber(trx, row.component_item_id),
-          serial_number: serialNumber, is_used: true,
-        });
-        resultId = 'ai_' + row.id + '_split' + Date.now() + Math.random().toString(36).slice(2, 4);
-        await trx('mfg_assembly_items').insert({
-          id: resultId, assembly_id: row.assembly_id, assembly_unit_id: row.assembly_unit_id,
-          component_item_id: row.component_item_id, consumed_lot_id: row.consumed_lot_id,
-          quantity: 1, consumed_serial_unit_id: psuId,
-        });
-      } else {
-        const psuId = 'psu_' + Date.now() + Math.random().toString(36).slice(2, 6);
-        await trx('inv_purchase_serial_units').insert({
-          id: psuId, item_id: row.component_item_id, lot_id: row.consumed_lot_id || null,
-          purchase_item_id: null, unit_number: await nextSerialUnitNumber(trx, row.component_item_id),
-          serial_number: serialNumber, is_used: true,
-        });
-        await trx('mfg_assembly_items').where({ id: row.id }).update({ consumed_serial_unit_id: psuId });
-      }
+      resultId = await setAssemblyItemSerial(trx, row, serialNumber);
     });
 
     const saved = await req.db('mfg_assembly_items').where({ id: resultId }).first();
@@ -1367,166 +1344,586 @@ router.delete('/assemblies/:id/purchase-links/:linkId', async (req, res) => {
 // missing quantity (the max across assemblies needing it, not a naive sum —
 // see inline comment below for why). Reuses the same batched stock lookup
 // GET /assemblies itself uses.
-// POST /api/:slug/manufacturing/assemblies/:id/reverse
+// ── Assembly edit helpers (PATCH /assemblies/:id) ─────────────────────────────
+
+const editError = (message, extra) => Object.assign(new Error(message), { httpStatus: 400, extra });
+const cleanSerial = (v) => (typeof v === 'string' ? v.trim() : '');
+const chunked = (arr, size = 1000) => Array.from({ length: Math.ceil(arr.length / size) }, (_, i) => arr.slice(i * size, (i + 1) * size));
+
+const ASM_SOLD_MESSAGE = "Units from this assembly have already been sold, so its BOM/components can't be changed. Only name, date and notes can be edited.";
+const ASM_USED_MESSAGE = "Finished units from this assembly have already been used or issued from stock, so its BOM/components can't be changed. Only name, date and notes can be edited.";
+
+// Customer PO by number, ignoring case and surrounding spaces.
+async function findCustomerPoByNumber(db, poNumber) {
+  const norm = String(poNumber || '').trim().toLowerCase();
+  if (!norm) return null;
+  return db('customer_purchase_orders').whereRaw('LOWER(LTRIM(RTRIM(po_number))) = ?', [norm]).first();
+}
+
+// A built assembly's real component list, from what it actually consumed —
+// so a rebuild keeps a one-off component list (POST's componentOverrides).
+function linesFromConsumedItems(items, quantityBuilt) {
+  const qty = Number(quantityBuilt) || 0;
+  const totals = new Map();
+  for (const i of items) totals.set(i.component_item_id, (totals.get(i.component_item_id) || 0) + Number(i.quantity));
+  return [...totals].map(([component_item_id, total]) => ({ component_item_id, quantity_per_unit: qty > 0 ? total / qty : 0 }));
+}
+
+function sameLines(a, b) {
+  if (a.length !== b.length) return false;
+  const m = new Map(a.map((l) => [l.component_item_id, Number(l.quantity_per_unit)]));
+  return b.every((l) => m.has(l.component_item_id) && Math.abs(m.get(l.component_item_id) - Number(l.quantity_per_unit)) < 1e-6);
+}
+
+// One component's consumption rows in build order (unit 1's pieces first),
+// the order componentSerials entries are matched to.
+function rowsInBuildOrder(rows, unitNumberById) {
+  return rows.slice().sort((a, b) => (unitNumberById.get(a.assembly_unit_id) || 0) - (unitNumberById.get(b.assembly_unit_id) || 0)
+    || String(a.id).localeCompare(String(b.id), undefined, { numeric: true }));
+}
+
+// Why a built assembly's stock can't be rebuilt, or null if it can: a unit
+// sold or on a sale, a unit used inside another assembly, or its
+// finished-good stock issued (Outward) or used by another assembly.
+async function assemblyUsageBlock(db, asmId, units) {
+  if (units.some((u) => u.sold)) return ASM_SOLD_MESSAGE;
+  for (const ids of chunked(units.map((u) => u.id))) {
+    if (await db('sale_items').whereIn('assembly_unit_id', ids).first()) return ASM_SOLD_MESSAGE;
+    if (await db('mfg_assembly_items').whereIn('consumed_unit_id', ids).first()) return ASM_USED_MESSAGE;
+  }
+  const lotIds = [...new Set(units.map((u) => u.output_lot_id).filter(Boolean))];
+  for (const ids of chunked(lotIds)) {
+    if (await db('inv_stock_issue_lots').whereIn('lot_id', ids).first()) return ASM_USED_MESSAGE;
+    if (await db('mfg_assembly_items').whereIn('consumed_lot_id', ids).whereNot({ assembly_id: asmId }).first()) return ASM_USED_MESSAGE;
+  }
+  return null;
+}
+
+// Same rules as a new build (validateAssemblySerials), except this
+// assembly's own units and the serial records listed in ignorePsuIds don't
+// count as clashes (they are being replaced or re-numbered by this edit).
+async function checkSerialClashes(db, { unitSerials = [], componentSerials = {}, ignorePsuIds = [], assemblyId }) {
+  const ignore = new Set(ignorePsuIds);
+  const units = (unitSerials || []).map(cleanSerial).filter(Boolean);
+  const comps = Object.values(componentSerials || {}).flat().map(cleanSerial).filter(Boolean);
+  for (const list of [units, comps]) {
+    const seen = new Set();
+    for (const sn of list) {
+      if (seen.has(sn)) return `Serial number "${sn}" is used more than once in this build`;
+      seen.add(sn);
+    }
+  }
+  for (const sn of [...units, ...comps]) {
+    const unitClash = await db('mfg_assembly_units').where({ serial_number: sn }).whereNot({ assembly_id: assemblyId }).first();
+    if (unitClash) return `Serial number "${sn}" is already in use`;
+    const psuClash = await db('inv_purchase_serial_units').where({ serial_number: sn }).first();
+    if (psuClash && !ignore.has(psuClash.id)) return `Serial number "${sn}" is already in use`;
+  }
+  return null;
+}
+
+// Sets the serial on one consumed serial-tracked piece (an mfg_assembly_items
+// row) without touching stock. Returns the id of the row now carrying it.
+//   1. Row already links a serial unit -> edit that serial in place.
+//   2. Unlinked row with quantity > 1 (an aggregate row) -> peel ONE piece
+//      off into a new quantity=1 row carrying the serial.
+//   3. Unlinked row with quantity 1 -> link this row directly.
+async function setAssemblyItemSerial(trx, row, serialNumber) {
+  if (row.consumed_serial_unit_id) {
+    await trx('inv_purchase_serial_units').where({ id: row.consumed_serial_unit_id }).update({ serial_number: serialNumber });
+    return row.id;
+  }
+  const psuId = 'psu_' + Date.now() + Math.random().toString(36).slice(2, 6);
+  await trx('inv_purchase_serial_units').insert({
+    id: psuId, item_id: row.component_item_id, lot_id: row.consumed_lot_id || null,
+    purchase_item_id: null, unit_number: await nextSerialUnitNumber(trx, row.component_item_id),
+    serial_number: serialNumber, is_used: true,
+  });
+  if (Number(row.quantity) > 1) {
+    await trx('mfg_assembly_items').where({ id: row.id }).update({ quantity: Number(row.quantity) - 1 });
+    const newId = 'ai_' + row.id + '_split' + Date.now() + Math.random().toString(36).slice(2, 4);
+    await trx('mfg_assembly_items').insert({
+      id: newId, assembly_id: row.assembly_id, assembly_unit_id: row.assembly_unit_id,
+      component_item_id: row.component_item_id, consumed_lot_id: row.consumed_lot_id,
+      quantity: 1, consumed_serial_unit_id: psuId,
+    });
+    return newId;
+  }
+  await trx('mfg_assembly_items').where({ id: row.id }).update({ consumed_serial_unit_id: psuId });
+  return row.id;
+}
+
+// Applies serialNumbers (finished units, by unit number) and componentSerials
+// ({ componentItemId: [serial per piece, in build order] }) to a BUILT
+// assembly without touching stock. A blank entry leaves that unit/piece as it is.
+async function applySerialEdits(trx, asmId, { serialNumbers, componentSerials }) {
+  const units = await trx('mfg_assembly_units').where({ assembly_id: asmId }).orderBy('unit_number', 'asc');
+
+  if (Array.isArray(serialNumbers)) {
+    if (serialNumbers.length > units.length) {
+      throw editError(`${serialNumbers.length} unit serial numbers were given, but this assembly has ${units.length} units.`);
+    }
+    const changes = [];
+    serialNumbers.forEach((sn, idx) => {
+      const v = cleanSerial(sn);
+      if (v && v !== units[idx].serial_number) changes.push([units[idx].id, v]);
+    });
+    // Clear first, then set, so serials can move between units without
+    // tripping the unique index part-way through.
+    for (const ids of chunked(changes.map((c) => c[0]))) await trx('mfg_assembly_units').whereIn('id', ids).update({ serial_number: null });
+    for (const [id, v] of changes) await trx('mfg_assembly_units').where({ id }).update({ serial_number: v });
+  }
+
+  if (componentSerials) {
+    const unitNumberById = new Map(units.map((u) => [u.id, u.unit_number]));
+    const items = await trx('mfg_assembly_items').where({ assembly_id: asmId });
+    const renames = []; // [serialUnitId, newSerial]
+    const links = [];   // [assemblyItemId, [serials]]
+    for (const [componentItemId, list] of Object.entries(componentSerials)) {
+      if (!Array.isArray(list)) throw editError('componentSerials must be { componentItemId: [serial numbers] }');
+      const comp = await trx('inv_items').where({ id: componentItemId }).first();
+      const rows = rowsInBuildOrder(items.filter((i) => i.component_item_id === componentItemId), unitNumberById);
+      if (!rows.length || !comp?.serial_tracked) {
+        if (list.some((sn) => cleanSerial(sn))) throw editError(`${comp?.name || componentItemId} is not a serial-tracked component of this assembly.`);
+        continue;
+      }
+      const pieces = rows.reduce((n, r) => n + Math.round(Number(r.quantity)), 0);
+      if (list.length > pieces) {
+        throw editError(`${list.length} serial numbers were given for ${comp.name}, but this assembly used ${pieces}.`);
+      }
+      let p = 0;
+      for (const r of rows) {
+        const q = Math.round(Number(r.quantity));
+        const vals = list.slice(p, p + q).map(cleanSerial);
+        p += q;
+        if (r.consumed_serial_unit_id) {
+          if (vals[0]) renames.push([r.consumed_serial_unit_id, vals[0]]);
+        } else if (vals.some(Boolean)) {
+          links.push([r.id, vals.filter(Boolean)]);
+        }
+      }
+    }
+    const current = new Map();
+    for (const ids of chunked(renames.map((r) => r[0]))) {
+      for (const u of await trx('inv_purchase_serial_units').whereIn('id', ids)) current.set(u.id, u.serial_number);
+    }
+    const realRenames = renames.filter(([id, v]) => current.get(id) !== v);
+    for (const ids of chunked(realRenames.map((r) => r[0]))) await trx('inv_purchase_serial_units').whereIn('id', ids).update({ serial_number: null });
+    for (const [id, v] of realRenames) await trx('inv_purchase_serial_units').where({ id }).update({ serial_number: v });
+    for (const [rowId, vals] of links) {
+      for (const v of vals) {
+        const row = await trx('mfg_assembly_items').where({ id: rowId }).first();
+        await setAssemblyItemSerial(trx, row, v);
+      }
+    }
+  }
+}
+
+// The stock side of reversing a built assembly: removes its units, their
+// consumption rows and its finished-good lot(s), and returns every consumed
+// component to the lot it came from. Shared by POST /assemblies/:id/reverse
+// and the rebuild in PATCH /assemblies/:id. Returns the removed rows.
+async function reverseAssemblyStock(trx, asm) {
+  const units = await trx('mfg_assembly_units').where({ assembly_id: asm.id });
+  const items = await trx('mfg_assembly_items').where({ assembly_id: asm.id });
+
+  // mfg_assembly_units.output_lot_id references inv_stock_lots
+  // (FK_mfg_au_lot) — the lot can't be deleted while a unit row still
+  // points at it. Clear that reference first, then delete the units and
+  // their per-component consumption rows, THEN the lots. Deleting the
+  // lot before clearing/removing the referencing unit (the previous
+  // order) hit the FK immediately. `units` and `items` were captured
+  // above before any deletes, so the restore-stock step below still has
+  // everything it needs even after these rows are gone.
+  await trx('mfg_assembly_units').where({ assembly_id: asm.id }).update({ output_lot_id: null });
+  await trx('mfg_assembly_items').where({ assembly_id: asm.id }).delete();
+  await trx('mfg_assembly_units').where({ assembly_id: asm.id }).delete();
+
+  // Remove the finished-product lot(s) now that nothing references them
+  const outputLotIds = [...new Set(units.map(u => u.output_lot_id).filter(Boolean))];
+  if (outputLotIds.length) await trx('inv_stock_lots').whereIn('id', outputLotIds).delete();
+  await recomputeItemStock(trx, asm.product_item_id);
+
+  // Restore component stock by re-creating lots from the assembly_items
+  // traceability captured before it was deleted.
+  const restoreByLot = {};
+  for (const ai of items) {
+    restoreByLot[ai.consumed_lot_id] = (restoreByLot[ai.consumed_lot_id] || 0) + Number(ai.quantity);
+  }
+  for (const [lotId, qty] of Object.entries(restoreByLot)) {
+    await trx('inv_stock_lots').where({ id: lotId }).increment('quantity_remaining', qty);
+  }
+
+  // Get unique component item ids
+  const componentItemIds = [...new Set(items.map(i => i.component_item_id))];
+  for (const itemId of componentItemIds) {
+    await recomputeItemStock(trx, itemId);
+  }
+  return { units, items, componentItemIds };
+}
+
+// Quantity change on a BUILT assembly using the existing logic: increasing
+// consumes more component stock (BOM lines) and adds units; decreasing
+// returns the highest-numbered units' component stock (refusing if any of
+// them were sold). Writes cost/quantity into `updates`. Returns the item ids
+// whose stock changed.
+async function adjustBuiltQuantity(trx, asm, newQty, lotDate, updates) {
+  const delta = newQty - Number(asm.quantity_built);
+  const changedItemIds = [asm.product_item_id];
+  if (delta > 0) {
+    const lines = await trx('mfg_bom_lines').where({ bom_id: asm.bom_id });
+    // Consume more stock for the additional units, same pre-flight
+    // check pattern as a fresh build.
+    const shortfalls = [];
+    const requirements = [];
+    for (const line of lines) {
+      const item = await trx('inv_items').where({ id: line.component_item_id }).first();
+      const required = Number(line.quantity_per_unit) * delta;
+      const available = Number(item?.stock || 0);
+      requirements.push({ item, required, quantityPerUnit: Number(line.quantity_per_unit) });
+      if (available < required) shortfalls.push(`${item?.name || line.component_item_id}: need ${required}, have ${available}`);
+    }
+    if (shortfalls.length) throw new Error('Not enough stock to increase quantity: ' + shortfalls.join('; '));
+
+    let addedComponentCost = 0;
+    const distributionByComponent = {}; // item.id -> per-unit [{lotId, quantity}] arrays, indexed 0..delta-1
+    for (const { item, required, quantityPerUnit } of requirements) {
+      const consumed = await consumeStockFIFO(trx, item.id, required);
+      for (const c of consumed) addedComponentCost += c.quantityConsumed * c.unitCost;
+      distributionByComponent[item.id] = distributeConsumptionAcrossUnits(consumed, quantityPerUnit, delta);
+      await recomputeItemStock(trx, item.id);
+      changedItemIds.push(item.id);
+    }
+    const addedOutputLotId = await createLot(trx, {
+      itemId: asm.product_item_id, lotRef: asm.assembly_number + '-adj',
+      quantity: delta, unitCost: addedComponentCost / delta,
+      receivedDate: lotDate,
+      source: 'assembly', notes: `Quantity increase on assembly ${asm.assembly_number}`,
+    });
+    await recomputeItemStock(trx, asm.product_item_id);
+
+    const existingUnits = await trx('mfg_assembly_units').where({ assembly_id: asm.id });
+    let nextUnitNum = existingUnits.length + 1;
+    for (let i = 0; i < delta; i++) {
+      const unitId = 'unit_' + asm.id + '_' + nextUnitNum;
+      await trx('mfg_assembly_units').insert({ id: unitId, assembly_id: asm.id, unit_number: nextUnitNum, output_lot_id: addedOutputLotId, sold: 0 });
+      // Same real-distribution fix as POST /assemblies — one row per
+      // lot this unit's share actually came from, not a re-guessed
+      // "oldest lot" (which also never checked quantity_remaining > 0).
+      for (const { item } of requirements) {
+        const rowsForThisUnit = distributionByComponent[item.id][i] || [];
+        for (const [rowIdx, { lotId, quantity }] of rowsForThisUnit.entries()) {
+          await trx('mfg_assembly_items').insert({
+            id: 'ai_' + unitId + '_' + item.id.slice(-6) + '_' + rowIdx,
+            assembly_id: asm.id, assembly_unit_id: unitId,
+            component_item_id: item.id, consumed_lot_id: lotId, quantity,
+          });
+        }
+      }
+      nextUnitNum++;
+    }
+    const newTotalCost = Number(asm.total_cost || 0) + addedComponentCost;
+    updates.quantity_built = newQty;
+    updates.total_cost = newTotalCost;
+    updates.unit_cost = newTotalCost / newQty;
+  } else {
+    // Decreasing: remove the highest-numbered units and return their
+    // component stock, refusing if any of those units were sold.
+    const removeCount = Math.abs(delta);
+    const unitsToRemove = await trx('mfg_assembly_units')
+      .where({ assembly_id: asm.id }).orderBy('unit_number', 'desc').limit(removeCount);
+    if (unitsToRemove.some(u => u.sold)) {
+      throw new Error('Cannot reduce quantity: one or more of the units that would be removed have already been sold');
+    }
+    const unitIds = unitsToRemove.map(u => u.id);
+    const itemsToRestore = await trx('mfg_assembly_items').whereIn('assembly_unit_id', unitIds);
+    const restoreByLot = {};
+    for (const ai of itemsToRestore) restoreByLot[ai.consumed_lot_id] = (restoreByLot[ai.consumed_lot_id] || 0) + Number(ai.quantity);
+    for (const [lotId, qty] of Object.entries(restoreByLot)) {
+      await trx('inv_stock_lots').where({ id: lotId }).increment('quantity_remaining', qty);
+    }
+    const componentItemIds = [...new Set(itemsToRestore.map(i => i.component_item_id))];
+    for (const itemId of componentItemIds) await recomputeItemStock(trx, itemId);
+    changedItemIds.push(...componentItemIds);
+
+    await trx('mfg_assembly_items').whereIn('assembly_unit_id', unitIds).delete();
+    await trx('mfg_assembly_units').whereIn('id', unitIds).delete();
+
+    // Shrink the finished-product output lot by the removed quantity.
+    const outputLotId = unitsToRemove[0]?.output_lot_id;
+    if (outputLotId) await trx('inv_stock_lots').where({ id: outputLotId }).decrement('quantity_remaining', removeCount);
+    await recomputeItemStock(trx, asm.product_item_id);
+
+    const removedCost = Number(asm.unit_cost || 0) * removeCount;
+    const newTotalCost = Math.max(0, Number(asm.total_cost || 0) - removedCost);
+    updates.quantity_built = newQty;
+    updates.total_cost = newTotalCost;
+    updates.unit_cost = newQty > 0 ? newTotalCost / newQty : 0;
+  }
+  return changedItemIds;
+}
+
 // PATCH /api/:slug/manufacturing/assemblies/:id
-// Body: { name?, notes?, customerPoNumber?, quantityBuilt? }
-// Editing quantityBuilt adjusts real stock: increasing consumes additional
-// component stock and adds new units (same validation as a fresh build);
-// decreasing returns component stock and removes the highest-numbered units
-// (refusing if any of those units were already sold).
+// Body (every field optional — send only what changes, or the whole form):
+//   { name, assemblyDate, notes, customerPoNumber, bomId, quantityBuilt,
+//     componentOverrides, componentSerials, serialNumbers }
+// - Built assembly:
+//   · name / assemblyDate / notes / customerPoNumber: updated in place
+//     (a new date also moves its finished-good lots' received_date).
+//   · serialNumbers / componentSerials: re-numbered in place, no stock change.
+//   · quantityBuilt alone: the existing quantity logic (increase consumes
+//     more stock, decrease returns stock from unsold units).
+//   · bomId / componentOverrides (or a quantity increase on an assembly built
+//     with its own component list): "reverse and rebuild" in ONE transaction
+//     — same id and assembly number; blocked once any unit was sold/used; if
+//     stock is short for the new version nothing changes and 400 + shortages.
+// - On-hold assembly: every field is saved as given (no stock is involved)
+//   and the shortages are re-checked and returned.
 router.patch('/assemblies/:id', async (req, res) => {
   try {
     const asm = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
     if (!asm) return res.status(404).json({ error: 'Assembly not found' });
     if (asm.status === 'reversed') return res.status(400).json({ error: 'This assembly was reversed and cannot be edited.' });
-    const { name, notes, customerPoNumber, quantityBuilt } = req.body;
+    const b = req.body || {};
+    const { name, notes, customerPoNumber, quantityBuilt, bomId, componentOverrides, componentSerials, serialNumbers } = b;
 
-    // assemblyDate is optional on edit: when given it is validated and saved,
-    // and (for a built assembly) its finished-good stock lots get the same date.
-    // When left out, the date is unchanged.
+    // ── Validate everything first; nothing is written until it all passes.
     let newAssemblyDate = null;
-    if (req.body.assemblyDate !== undefined) {
-      const parsedDate = parseAssemblyDate(req.body.assemblyDate);
+    if (b.assemblyDate !== undefined) {
+      const parsedDate = parseAssemblyDate(b.assemblyDate);
       if (parsedDate.error) return res.status(400).json({ error: parsedDate.error });
       if (!parsedDate.date) return res.status(400).json({ error: 'Assembly date cannot be empty.' });
       newAssemblyDate = parsedDate.date;
     }
     const dateColumnExists = await hasAssemblyDateColumn(req);
-    // Date for any new finished-good lot this edit creates.
-    const lotDate = newAssemblyDate || toDateOnly(asm.assembly_date) || toDateOnly(asm.created_at) || localDateString();
+    const currentDate = toDateOnly(asm.assembly_date) || toDateOnly(asm.created_at) || localDateString();
+    const finalDate = newAssemblyDate || currentDate;
 
-    const simpleUpdates = { updated_at: new Date() };
-    if (name !== undefined) simpleUpdates.name = name;
-    if (notes !== undefined) simpleUpdates.notes = notes;
-    if (customerPoNumber !== undefined) simpleUpdates.customer_po_number = customerPoNumber;
-    if (newAssemblyDate && dateColumnExists) simpleUpdates.assembly_date = newAssemblyDate;
-
-    // An on-hold assembly hasn't consumed any stock yet — changing its
-    // planned quantity is a plain field edit, never the stock-adjustment
-    // dance below (which assumes real units/lots already exist).
-    if (asm.status === 'on_hold') {
-      if (quantityBuilt !== undefined) {
-        const newQty = Number(quantityBuilt);
-        if (!newQty || newQty <= 0) return res.status(400).json({ error: 'quantityBuilt must be positive' });
-        simpleUpdates.quantity_built = newQty;
-      }
-      await req.db('mfg_assemblies').where({ id: req.params.id }).update(simpleUpdates);
-      const savedOnHold = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
-      req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(savedOnHold));
-      return res.json(mapAssembly(savedOnHold));
+    const oldQty = Number(asm.quantity_built);
+    let newQty = oldQty;
+    if (quantityBuilt !== undefined) {
+      newQty = Number(quantityBuilt);
+      if (!newQty || newQty <= 0) return res.status(400).json({ error: 'quantityBuilt must be positive' });
     }
 
-    if (quantityBuilt !== undefined && Number(quantityBuilt) !== Number(asm.quantity_built)) {
-      const newQty = Number(quantityBuilt);
-      if (!newQty || newQty <= 0) return res.status(400).json({ error: 'quantityBuilt must be positive' });
-      const delta = newQty - Number(asm.quantity_built);
-      const bom = await req.db('mfg_boms').where({ id: asm.bom_id }).first();
-      const lines = await req.db('mfg_bom_lines').where({ bom_id: asm.bom_id });
+    const bomChanged = bomId !== undefined && bomId !== null && bomId !== '' && bomId !== asm.bom_id;
+    const finalBom = await req.db('mfg_boms').where({ id: bomChanged ? bomId : asm.bom_id }).first();
+    if (!finalBom) return res.status(400).json({ error: bomChanged ? 'BOM not found' : "This assembly's BOM no longer exists." });
+    const finalBomLines = await req.db('mfg_bom_lines').where({ bom_id: finalBom.id });
+
+    // componentOverrides: a non-empty list replaces the BOM's lines for this
+    // build (same as POST); [] or null means "use the BOM's lines".
+    const overridesGiven = componentOverrides !== undefined;
+    let overrideLines = null;
+    if (overridesGiven && componentOverrides !== null) {
+      if (!Array.isArray(componentOverrides)) return res.status(400).json({ error: 'componentOverrides must be a list of { componentItemId, quantityPerUnit }' });
+      if (componentOverrides.length) {
+        const resolved = await resolveComponentOverrides(req.db, componentOverrides);
+        if (resolved.error) return res.status(400).json({ error: resolved.error });
+        overrideLines = resolved.lines;
+      }
+    }
+    if (componentSerials !== undefined && componentSerials !== null && (typeof componentSerials !== 'object' || Array.isArray(componentSerials))) {
+      return res.status(400).json({ error: 'componentSerials must be { componentItemId: [serial numbers] }' });
+    }
+    if (serialNumbers !== undefined && serialNumbers !== null && !Array.isArray(serialNumbers)) {
+      return res.status(400).json({ error: 'serialNumbers must be a list (one per unit)' });
+    }
+
+    // customerPoNumber: must be an existing customer PO that includes the
+    // (new) BOM. Checked when the PO or the BOM changes; '' or null clears it.
+    const cleanPo = customerPoNumber === undefined ? undefined : (String(customerPoNumber ?? '').trim() || null);
+    const poChanged = cleanPo !== undefined
+      && String(cleanPo || '').toLowerCase() !== String(asm.customer_po_number || '').trim().toLowerCase();
+    let finalPoNumber = cleanPo !== undefined ? cleanPo : (asm.customer_po_number || null);
+    let newPo = null;
+    if (finalPoNumber && (poChanged || bomChanged)) {
+      newPo = await findCustomerPoByNumber(req.db, finalPoNumber);
+      if (!newPo) return res.status(400).json({ error: `Customer PO "${finalPoNumber}" was not found.` });
+      const hasBom = await req.db('customer_purchase_order_items').where({ purchase_order_id: newPo.id, bom_id: finalBom.id }).first();
+      if (!hasBom) return res.status(400).json({ error: `Customer PO "${newPo.po_number}" doesn't include the BOM "${finalBom.name}".` });
+      finalPoNumber = newPo.po_number;
+    }
+    const recomputePos = poChanged || bomChanged || newQty !== oldQty;
+    const oldPo = recomputePos && asm.customer_po_number ? await findCustomerPoByNumber(req.db, asm.customer_po_number) : null;
+    if (recomputePos && finalPoNumber && !newPo) newPo = await findCustomerPoByNumber(req.db, finalPoNumber);
+    const poIdsToRecompute = recomputePos ? [...new Set([oldPo?.id, newPo?.id].filter(Boolean))] : [];
+
+    // Header fields saved in every case.
+    const header = { updated_at: new Date() };
+    if (name !== undefined) header.name = name;
+    if (notes !== undefined) header.notes = notes;
+    if (cleanPo !== undefined) header.customer_po_number = finalPoNumber;
+    if (newAssemblyDate && dateColumnExists) header.assembly_date = newAssemblyDate;
+
+    const changedFields = Object.keys(b).filter((k) => b[k] !== undefined);
+    const logEdit = (mode) => console.info(`[manufacturing] assembly ${asm.id} (${asm.assembly_number}) edited (${mode}) `
+      + `by user=${req.user?.userId || req.auth?.userId || 'unknown'} company=${req.company?.slug} at ${new Date().toISOString()}: `
+      + `fields=${changedFields.join(',') || '-'}${bomChanged ? ` bom ${asm.bom_id} -> ${finalBom.id}` : ''}${newQty !== oldQty ? ` qty ${oldQty} -> ${newQty}` : ''}`);
+
+    // ── On hold: no stock used yet, so every field is a plain edit.
+    if (asm.status === 'on_hold') {
+      const pending = parsePendingDetails(asm.pending_details) || { serialNumbers: [], componentSerials: {}, componentOverrides: [] };
+      if (serialNumbers !== undefined) pending.serialNumbers = serialNumbers || [];
+      if (componentSerials !== undefined) pending.componentSerials = componentSerials || {};
+      if (overridesGiven) {
+        pending.componentOverrides = (overrideLines || []).map((l) => ({ componentItemId: l.component_item_id, quantityPerUnit: Number(l.quantity_per_unit) }));
+      } else if (bomChanged) {
+        pending.componentOverrides = []; // a new BOM brings its own lines
+      }
+      const lines = pending.componentOverrides.length
+        ? pending.componentOverrides.map((o) => ({ component_item_id: o.componentItemId, quantity_per_unit: Number(o.quantityPerUnit) }))
+        : finalBomLines;
+      if (!lines.length) return res.status(400).json({ error: 'This BOM has no component lines' });
+      if (serialNumbers !== undefined || componentSerials !== undefined) {
+        const serialError = await checkSerialClashes(req.db, { unitSerials: pending.serialNumbers, componentSerials: pending.componentSerials, assemblyId: asm.id });
+        if (serialError) return res.status(400).json({ error: serialError });
+      }
 
       await req.db.transaction(async (trx) => {
-        if (delta > 0) {
-          // Consume more stock for the additional units, same pre-flight
-          // check pattern as a fresh build.
-          const shortfalls = [];
-          const requirements = [];
-          for (const line of lines) {
-            const item = await trx('inv_items').where({ id: line.component_item_id }).first();
-            const required = Number(line.quantity_per_unit) * delta;
-            const available = Number(item?.stock || 0);
-            requirements.push({ item, required, quantityPerUnit: Number(line.quantity_per_unit) });
-            if (available < required) shortfalls.push(`${item?.name || line.component_item_id}: need ${required}, have ${available}`);
-          }
-          if (shortfalls.length) throw new Error('Not enough stock to increase quantity: ' + shortfalls.join('; '));
-
-          let addedComponentCost = 0;
-          const distributionByComponent = {}; // item.id -> per-unit [{lotId, quantity}] arrays, indexed 0..delta-1
-          for (const { item, required, quantityPerUnit } of requirements) {
-            const consumed = await consumeStockFIFO(trx, item.id, required);
-            for (const c of consumed) addedComponentCost += c.quantityConsumed * c.unitCost;
-            distributionByComponent[item.id] = distributeConsumptionAcrossUnits(consumed, quantityPerUnit, delta);
-            await recomputeItemStock(trx, item.id);
-          }
-          const addedOutputLotId = await createLot(trx, {
-            itemId: asm.product_item_id, lotRef: asm.assembly_number + '-adj',
-            quantity: delta, unitCost: addedComponentCost / delta,
-            receivedDate: lotDate,
-            source: 'assembly', notes: `Quantity increase on assembly ${asm.assembly_number}`,
-          });
-          await recomputeItemStock(trx, asm.product_item_id);
-
-          const existingUnits = await trx('mfg_assembly_units').where({ assembly_id: req.params.id });
-          let nextUnitNum = existingUnits.length + 1;
-          for (let i = 0; i < delta; i++) {
-            const unitId = 'unit_' + req.params.id + '_' + nextUnitNum;
-            await trx('mfg_assembly_units').insert({ id: unitId, assembly_id: req.params.id, unit_number: nextUnitNum, output_lot_id: addedOutputLotId, sold: 0 });
-            // Same real-distribution fix as POST /assemblies — one row per
-            // lot this unit's share actually came from, not a re-guessed
-            // "oldest lot" (which also never checked quantity_remaining > 0).
-            for (const { item } of requirements) {
-              const rowsForThisUnit = distributionByComponent[item.id][i] || [];
-              for (const [rowIdx, { lotId, quantity }] of rowsForThisUnit.entries()) {
-                await trx('mfg_assembly_items').insert({
-                  id: 'ai_' + unitId + '_' + item.id.slice(-6) + '_' + rowIdx,
-                  assembly_id: req.params.id, assembly_unit_id: unitId,
-                  component_item_id: item.id, consumed_lot_id: lotId, quantity,
-                });
-              }
-            }
-            nextUnitNum++;
-          }
-          const newTotalCost = Number(asm.total_cost || 0) + addedComponentCost;
-          simpleUpdates.quantity_built = newQty;
-          simpleUpdates.total_cost = newTotalCost;
-          simpleUpdates.unit_cost = newTotalCost / newQty;
-        } else {
-          // Decreasing: remove the highest-numbered units and return their
-          // component stock, refusing if any of those units were sold.
-          const removeCount = Math.abs(delta);
-          const unitsToRemove = await trx('mfg_assembly_units')
-            .where({ assembly_id: req.params.id }).orderBy('unit_number', 'desc').limit(removeCount);
-          if (unitsToRemove.some(u => u.sold)) {
-            throw new Error('Cannot reduce quantity: one or more of the units that would be removed have already been sold');
-          }
-          const unitIds = unitsToRemove.map(u => u.id);
-          const itemsToRestore = await trx('mfg_assembly_items').whereIn('assembly_unit_id', unitIds);
-          const restoreByLot = {};
-          for (const ai of itemsToRestore) restoreByLot[ai.consumed_lot_id] = (restoreByLot[ai.consumed_lot_id] || 0) + Number(ai.quantity);
-          for (const [lotId, qty] of Object.entries(restoreByLot)) {
-            await trx('inv_stock_lots').where({ id: lotId }).increment('quantity_remaining', qty);
-          }
-          const componentItemIds = [...new Set(itemsToRestore.map(i => i.component_item_id))];
-          for (const itemId of componentItemIds) await recomputeItemStock(trx, itemId);
-
-          await trx('mfg_assembly_items').whereIn('assembly_unit_id', unitIds).delete();
-          await trx('mfg_assembly_units').whereIn('id', unitIds).delete();
-
-          // Shrink the finished-product output lot by the removed quantity.
-          const outputLotId = unitsToRemove[0]?.output_lot_id;
-          if (outputLotId) await trx('inv_stock_lots').where({ id: outputLotId }).decrement('quantity_remaining', removeCount);
-          await recomputeItemStock(trx, asm.product_item_id);
-
-          const removedCost = Number(asm.unit_cost || 0) * removeCount;
-          const newTotalCost = Math.max(0, Number(asm.total_cost || 0) - removedCost);
-          simpleUpdates.quantity_built = newQty;
-          simpleUpdates.total_cost = newTotalCost;
-          simpleUpdates.unit_cost = newQty > 0 ? newTotalCost / newQty : 0;
-        }
+        await trx('mfg_assemblies').where({ id: asm.id }).update({
+          ...header,
+          bom_id: finalBom.id, product_item_id: finalBom.product_item_id,
+          quantity_built: newQty,
+          pending_details: JSON.stringify(pending),
+        });
+        for (const poId of poIdsToRecompute) await recomputeCustomerPoStatus(trx, poId);
       });
+      logEdit('on hold');
+
+      const { shortages } = await buildRequirementsAndShortages(req.db, lines, newQty);
+      const savedOnHold = await req.db('mfg_assemblies').where({ id: asm.id }).first();
+      req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(savedOnHold));
+      return res.json({ ...mapAssembly(savedOnHold), units: [], shortages, readyToBuild: shortages.length === 0, rebuilt: false });
     }
 
-    await req.db.transaction(async (trx) => {
-      await trx('mfg_assemblies').where({ id: req.params.id }).update(simpleUpdates);
-      // Keep this assembly's finished-good stock lots on the same date.
-      if (newAssemblyDate) {
-        const unitLots = await trx('mfg_assembly_units').where({ assembly_id: req.params.id }).select('output_lot_id');
-        const lotIds = [...new Set(unitLots.map((u) => u.output_lot_id).filter(Boolean))];
-        if (lotIds.length) await trx('inv_stock_lots').whereIn('id', lotIds).update({ received_date: newAssemblyDate });
+    // ── Built assembly.
+    const units = await req.db('mfg_assembly_units').where({ assembly_id: asm.id }).orderBy('unit_number', 'asc');
+    const items = await req.db('mfg_assembly_items').where({ assembly_id: asm.id });
+    const currentBomLines = bomChanged ? await req.db('mfg_bom_lines').where({ bom_id: asm.bom_id }) : finalBomLines;
+    // No consumption rows (e.g. an older build) -> treat it as built from its BOM.
+    const builtLines = items.length ? linesFromConsumedItems(items, oldQty) : currentBomLines;
+    const targetLines = overridesGiven ? (overrideLines || finalBomLines) : (bomChanged ? finalBomLines : builtLines);
+    const structural = bomChanged
+      || (overridesGiven && !sameLines(targetLines, builtLines))
+      // The existing increase logic only knows the BOM's lines, so a build
+      // made with its own component list is rebuilt instead.
+      || (newQty > oldQty && !sameLines(builtLines, currentBomLines));
+
+    const changedItemIds = new Set();
+
+    if (structural) {
+      if (!targetLines.length) return res.status(400).json({ error: 'This BOM has no component lines' });
+      const block = await assemblyUsageBlock(req.db, asm.id, units);
+      if (block) return res.status(400).json({ error: block });
+
+      // Serial records the original build typed in (no purchase link) are
+      // replaced by the rebuild; purchase-received ones go back to available.
+      const oldPsuIds = [...new Set(items.map((i) => i.consumed_serial_unit_id).filter(Boolean))];
+      const oldPsus = [];
+      for (const ids of chunked(oldPsuIds)) oldPsus.push(...await req.db('inv_purchase_serial_units').whereIn('id', ids));
+      const psuById = new Map(oldPsus.map((p) => [p.id, p]));
+      const replacedPsuIds = oldPsus.filter((p) => !p.purchase_item_id).map((p) => p.id);
+      const releasedPsuIds = oldPsus.filter((p) => p.purchase_item_id).map((p) => p.id);
+
+      // Defaults: keep the serials already entered unless new ones are sent.
+      let effectiveComponentSerials = componentSerials || null;
+      if (!effectiveComponentSerials) {
+        effectiveComponentSerials = {};
+        const unitNumberById = new Map(units.map((u) => [u.id, u.unit_number]));
+        const byComponent = new Map();
+        for (const i of items) {
+          if (!byComponent.has(i.component_item_id)) byComponent.set(i.component_item_id, []);
+          byComponent.get(i.component_item_id).push(i);
+        }
+        for (const [componentItemId, rows] of byComponent) {
+          const list = [];
+          for (const r of rowsInBuildOrder(rows, unitNumberById)) {
+            const psu = r.consumed_serial_unit_id ? psuById.get(r.consumed_serial_unit_id) : null;
+            if (psu) list.push(psu.purchase_item_id ? '' : (psu.serial_number || ''));
+            else for (let k = 0; k < Math.round(Number(r.quantity)); k++) list.push('');
+          }
+          if (list.some(Boolean)) effectiveComponentSerials[componentItemId] = list;
+        }
       }
-    });
-    const saved = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
+      const effectiveSerialNumbers = Array.isArray(serialNumbers) ? serialNumbers : units.map((u) => u.serial_number || '');
+      const serialError = await checkSerialClashes(req.db, {
+        unitSerials: effectiveSerialNumbers, componentSerials: effectiveComponentSerials,
+        ignorePsuIds: replacedPsuIds, assemblyId: asm.id,
+      });
+      if (serialError) return res.status(400).json({ error: serialError });
+
+      await req.db.transaction(async (trx) => {
+        // 1) Reverse: return all consumed component stock, remove the
+        //    finished-good lot(s) and units (existing reverse logic).
+        const reversed = await reverseAssemblyStock(trx, asm);
+        reversed.componentItemIds.forEach((id) => changedItemIds.add(id));
+        changedItemIds.add(asm.product_item_id);
+        for (const ids of chunked(replacedPsuIds)) await trx('inv_purchase_serial_units').whereIn('id', ids).delete();
+        for (const ids of chunked(releasedPsuIds)) await trx('inv_purchase_serial_units').whereIn('id', ids).update({ is_used: false });
+
+        // 2) Rebuild with the new values (existing build logic), same id/number.
+        await trx('mfg_assemblies').where({ id: asm.id }).update({
+          ...header, bom_id: finalBom.id, product_item_id: finalBom.product_item_id, quantity_built: newQty,
+        });
+        const { requirements, shortages } = await buildRequirementsAndShortages(trx, targetLines, newQty);
+        if (shortages.length) {
+          const shortfallText = shortages.map(s => `${s.componentName}: need ${s.required}, have ${s.available}`).join('; ');
+          throw editError('Not enough stock: ' + shortfallText, { shortages });
+        }
+        const consumeResult = await consumeForAssembly(trx, { requirements, quantityBuilt: newQty, componentSerials: effectiveComponentSerials });
+        consumeResult.updatedItemIds.forEach((id) => changedItemIds.add(id));
+        changedItemIds.add(finalBom.product_item_id);
+        await trx('mfg_assemblies').where({ id: asm.id }).update({
+          unit_cost: consumeResult.unitCost, total_cost: consumeResult.totalCost, updated_at: new Date(),
+        });
+        await createAssemblyOutputAndUnits(trx, {
+          assemblyId: asm.id, assemblyNumber: asm.assembly_number, bom: finalBom, quantityBuilt: newQty,
+          unitCost: consumeResult.unitCost, assemblyDate: finalDate, requirements, serialNumbers: effectiveSerialNumbers,
+          distributionByComponent: consumeResult.distributionByComponent,
+          explicitSerialsByComponent: consumeResult.explicitSerialsByComponent,
+          fallbackQueueByComponent: consumeResult.fallbackQueueByComponent,
+          nextUnitNumberByComponent: consumeResult.nextUnitNumberByComponent,
+        });
+        for (const poId of poIdsToRecompute) await recomputeCustomerPoStatus(trx, poId);
+      });
+      logEdit('reverse and rebuild');
+    } else {
+      if (serialNumbers !== undefined || componentSerials !== undefined) {
+        const serialError = await checkSerialClashes(req.db, {
+          unitSerials: serialNumbers || [], componentSerials: componentSerials || {},
+          ignorePsuIds: items.map((i) => i.consumed_serial_unit_id).filter(Boolean), assemblyId: asm.id,
+        });
+        if (serialError) return res.status(400).json({ error: serialError });
+      }
+      await req.db.transaction(async (trx) => {
+        if (newQty !== oldQty) {
+          (await adjustBuiltQuantity(trx, asm, newQty, finalDate, header)).forEach((id) => changedItemIds.add(id));
+        }
+        await trx('mfg_assemblies').where({ id: asm.id }).update(header);
+        // Keep this assembly's finished-good stock lots on the same date.
+        if (newAssemblyDate) {
+          const unitLots = await trx('mfg_assembly_units').where({ assembly_id: asm.id }).select('output_lot_id');
+          const lotIds = [...new Set(unitLots.map((u) => u.output_lot_id).filter(Boolean))];
+          for (const ids of chunked(lotIds)) await trx('inv_stock_lots').whereIn('id', ids).update({ received_date: newAssemblyDate });
+        }
+        if (serialNumbers || componentSerials) await applySerialEdits(trx, asm.id, { serialNumbers, componentSerials });
+        for (const poId of poIdsToRecompute) await recomputeCustomerPoStatus(trx, poId);
+      });
+      logEdit('in place');
+    }
+
+    for (const itemId of changedItemIds) {
+      const savedItem = await req.db('inv_items').where({ id: itemId }).first();
+      if (savedItem) req.io.to(req.company.slug).emit('inv:item_updated', { id: savedItem.id, stock: Number(savedItem.stock), name: savedItem.name });
+    }
+    const saved = await req.db('mfg_assemblies').where({ id: asm.id }).first();
+    const savedUnits = await req.db('mfg_assembly_units').where({ assembly_id: asm.id }).orderBy('unit_number', 'asc');
     req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(saved));
-    res.json(mapAssembly(saved));
-  } catch (e) { res.status(400).json({ error: e.message }); }
+    res.json({ ...mapAssembly(saved), units: savedUnits.map(mapAssemblyUnit), shortages: [], rebuilt: structural });
+  } catch (e) {
+    res.status(e.httpStatus || 400).json({ error: e.message, ...(e.extra || {}) });
+  }
 });
 
 // PATCH /api/:slug/manufacturing/units/:unitId
@@ -1578,42 +1975,7 @@ router.post('/assemblies/:id/reverse', async (req, res) => {
     }
 
     await req.db.transaction(async (trx) => {
-      const units = await trx('mfg_assembly_units').where({ assembly_id: req.params.id });
-      const items = await trx('mfg_assembly_items').where({ assembly_id: req.params.id });
-
-      // mfg_assembly_units.output_lot_id references inv_stock_lots
-      // (FK_mfg_au_lot) — the lot can't be deleted while a unit row still
-      // points at it. Clear that reference first, then delete the units and
-      // their per-component consumption rows, THEN the lots. Deleting the
-      // lot before clearing/removing the referencing unit (the previous
-      // order) hit the FK immediately. `units` and `items` were captured
-      // above before any deletes, so the restore-stock step below still has
-      // everything it needs even after these rows are gone.
-      await trx('mfg_assembly_units').where({ assembly_id: req.params.id }).update({ output_lot_id: null });
-      await trx('mfg_assembly_items').where({ assembly_id: req.params.id }).delete();
-      await trx('mfg_assembly_units').where({ assembly_id: req.params.id }).delete();
-
-      // Remove the finished-product lot(s) now that nothing references them
-      const outputLotIds = [...new Set(units.map(u => u.output_lot_id).filter(Boolean))];
-      if (outputLotIds.length) await trx('inv_stock_lots').whereIn('id', outputLotIds).delete();
-      await recomputeItemStock(trx, asm.product_item_id);
-
-      // Restore component stock by re-creating lots from the assembly_items
-      // traceability captured before it was deleted.
-      const restoreByLot = {};
-      for (const ai of items) {
-        restoreByLot[ai.consumed_lot_id] = (restoreByLot[ai.consumed_lot_id] || 0) + Number(ai.quantity);
-      }
-      for (const [lotId, qty] of Object.entries(restoreByLot)) {
-        await trx('inv_stock_lots').where({ id: lotId }).increment('quantity_remaining', qty);
-      }
-
-      // Get unique component item ids
-      const componentItemIds = [...new Set(items.map(i => i.component_item_id))];
-      for (const itemId of componentItemIds) {
-        await recomputeItemStock(trx, itemId);
-      }
-
+      await reverseAssemblyStock(trx, asm);
       await trx('mfg_assemblies').where({ id: req.params.id }).update({ status: 'reversed', updated_at: new Date() });
     });
 
