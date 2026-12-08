@@ -1070,6 +1070,111 @@ function nextAssemblyNumber(lastAsm) {
   return 'ASM-' + String(nextNum).padStart(4, '0');
 }
 
+// ── Shared create logic (POST /assemblies and POST /assemblies/batch) ─────────
+
+// Validates one assembly line — a BOM + quantity + optional serials and
+// componentOverrides — with exactly the checks POST /assemblies has always
+// made. Returns { error } or the prepared line (its effective component lines
+// included). Reads only.
+async function prepareAssemblyLine(req, line) {
+  const { bomId, quantityBuilt, serialNumbers, componentSerials, componentOverrides } = line || {};
+  if (!bomId || !quantityBuilt || Number(quantityBuilt) <= 0) {
+    return { error: 'bomId and a positive quantityBuilt are required' };
+  }
+  const bom = await req.db('mfg_boms').where({ id: bomId }).first();
+  if (!bom) return { error: 'BOM not found' };
+
+  const hasOverrides = Array.isArray(componentOverrides) && componentOverrides.length > 0;
+  let lines;
+  if (hasOverrides) {
+    const resolved = await resolveComponentOverrides(req.db, componentOverrides);
+    if (resolved.error) return { error: resolved.error };
+    lines = resolved.lines;
+  } else {
+    lines = await req.db('mfg_bom_lines').where({ bom_id: bomId });
+  }
+  if (!lines.length) return { error: 'This BOM has no component lines' };
+
+  const serialError = await validateAssemblySerials(req, serialNumbers, componentSerials);
+  if (serialError) return { error: serialError };
+  return { bom, bomId, quantityBuilt, serialNumbers, componentSerials, componentOverrides, hasOverrides, lines };
+}
+
+// Saves one prepared line inside `trx`: builds it (consuming stock FIFO,
+// creating the finished-good lot and units) when the stock is there; else
+// saves it On Hold (nothing touched) when allowOnHold; else throws a 400 with
+// the shortages. Stock is read through `trx`, so lines saved earlier in the
+// same transaction are already deducted (a batch's combined need is
+// respected). Returns { shortages, updatedItemIds }.
+async function saveAssemblyLine(trx, p, opts) {
+  const { assemblyId, assemblyNumber, name, customerPoNumber, notes, allowOnHold, assemblyDate, dateColumn, createdBy, extraColumns = {} } = opts;
+  const { bom, bomId, quantityBuilt, serialNumbers, componentSerials, componentOverrides, hasOverrides, lines } = p;
+  const { requirements, shortages } = await buildRequirementsAndShortages(trx, lines, quantityBuilt);
+
+  if (shortages.length) {
+    if (!allowOnHold) {
+      const shortfallText = shortages.map(s => `${s.componentName}: need ${s.required}, have ${s.available}`).join('; ');
+      throw Object.assign(new Error('Not enough stock: ' + shortfallText), { httpStatus: 400, extra: { shortages } });
+    }
+    // On hold: save exactly what was requested, touch nothing else —
+    // no stock, no lots, no serial units, no cost. Replayed later by
+    // POST /assemblies/:id/build from pending_details.
+    await trx('mfg_assemblies').insert({
+      id: assemblyId, assembly_number: assemblyNumber,
+      name, bom_id: bomId,
+      product_item_id: bom.product_item_id,
+      quantity_built: quantityBuilt,
+      unit_cost: null, total_cost: null,
+      customer_po_number: customerPoNumber || null,
+      status: 'on_hold', notes: notes || null,
+      pending_details: JSON.stringify({
+        serialNumbers: serialNumbers || [], componentSerials: componentSerials || {},
+        componentOverrides: hasOverrides ? componentOverrides : [],
+      }),
+      ...dateColumn,
+      ...extraColumns,
+      created_by: createdBy,
+    });
+    return { shortages, updatedItemIds: [] };
+  }
+
+  const consumeResult = await consumeForAssembly(trx, { requirements, quantityBuilt, componentSerials });
+  await trx('mfg_assemblies').insert({
+    id: assemblyId, assembly_number: assemblyNumber,
+    name, bom_id: bomId,
+    product_item_id: bom.product_item_id,
+    quantity_built: quantityBuilt,
+    unit_cost: consumeResult.unitCost, total_cost: consumeResult.totalCost,
+    customer_po_number: customerPoNumber || null,
+    status: 'completed', notes: notes || null,
+    ...dateColumn,
+    ...extraColumns,
+    created_by: createdBy,
+  });
+  await createAssemblyOutputAndUnits(trx, {
+    assemblyId, assemblyNumber, bom, quantityBuilt, unitCost: consumeResult.unitCost, assemblyDate,
+    requirements, serialNumbers, distributionByComponent: consumeResult.distributionByComponent,
+    explicitSerialsByComponent: consumeResult.explicitSerialsByComponent,
+    fallbackQueueByComponent: consumeResult.fallbackQueueByComponent,
+    nextUnitNumberByComponent: consumeResult.nextUnitNumberByComponent,
+  });
+  return { shortages: [], updatedItemIds: [...consumeResult.updatedItemIds, bom.product_item_id] };
+}
+
+// The POST /assemblies response for one saved assembly.
+async function assemblyCreateResponse(db, assemblyId, shortages) {
+  const saved = await db('mfg_assemblies').where({ id: assemblyId }).first();
+  const units = await db('mfg_assembly_units').where({ assembly_id: assemblyId }).orderBy('unit_number', 'asc');
+  return { ...mapAssembly(saved), units: units.map(mapAssemblyUnit), shortages };
+}
+
+async function emitItemStock(req, itemIds) {
+  for (const itemId of [...new Set(itemIds)]) {
+    const savedItem = await req.db('inv_items').where({ id: itemId }).first();
+    if (savedItem) req.io.to(req.company.slug).emit('inv:item_updated', { id: savedItem.id, stock: Number(savedItem.stock), name: savedItem.name });
+  }
+}
+
 // POST /api/:slug/manufacturing/assemblies
 // Body gains: allowOnHold?: boolean — when true AND stock is short, saves
 // the assembly as status 'on_hold' (no stock touched at all) instead of
@@ -1084,7 +1189,7 @@ function nextAssemblyNumber(lastAsm) {
 // it does not merge with them.
 router.post('/assemblies', async (req, res) => {
   try {
-    const { bomId, quantityBuilt, name, customerPoNumber, notes, serialNumbers, componentSerials, allowOnHold, componentOverrides } = req.body;
+    const { bomId, quantityBuilt, name, customerPoNumber, notes, allowOnHold } = req.body;
     if (!bomId || !quantityBuilt || Number(quantityBuilt) <= 0) {
       return res.status(400).json({ error: 'bomId and a positive quantityBuilt are required' });
     }
@@ -1093,95 +1198,234 @@ router.post('/assemblies', async (req, res) => {
     const assemblyDate = parsedDate.date || localDateString();
     const dateColumn = (await hasAssemblyDateColumn(req)) ? { assembly_date: assemblyDate } : {};
     const createdBy = await requestUserId(req);
-    const bom = await req.db('mfg_boms').where({ id: bomId }).first();
-    if (!bom) return res.status(400).json({ error: 'BOM not found' });
-
-    const hasOverrides = Array.isArray(componentOverrides) && componentOverrides.length > 0;
-    let lines;
-    if (hasOverrides) {
-      const resolved = await resolveComponentOverrides(req.db, componentOverrides);
-      if (resolved.error) return res.status(400).json({ error: resolved.error });
-      lines = resolved.lines;
-    } else {
-      lines = await req.db('mfg_bom_lines').where({ bom_id: bomId });
-    }
-    if (!lines.length) return res.status(400).json({ error: 'This BOM has no component lines' });
-
-    const serialError = await validateAssemblySerials(req, serialNumbers, componentSerials);
-    if (serialError) return res.status(400).json({ error: serialError });
-
-    const { requirements, shortages } = await buildRequirementsAndShortages(req.db, lines, quantityBuilt);
+    const p = await prepareAssemblyLine(req, req.body);
+    if (p.error) return res.status(400).json({ error: p.error });
 
     const lastAsm = await req.db('mfg_assemblies').orderBy('created_at', 'desc').first();
     const assemblyNumber = nextAssemblyNumber(lastAsm);
     const assemblyId = 'asm_' + Date.now();
 
-    if (shortages.length) {
-      if (!allowOnHold) {
-        const shortfallText = shortages.map(s => `${s.componentName}: need ${s.required}, have ${s.available}`).join('; ');
-        return res.status(400).json({ error: 'Not enough stock: ' + shortfallText, shortages });
-      }
-      // On hold: save exactly what was requested, touch nothing else —
-      // no stock, no lots, no serial units, no cost. Replayed later by
-      // POST /assemblies/:id/build from pending_details.
-      await req.db('mfg_assemblies').insert({
-        id: assemblyId, assembly_number: assemblyNumber,
-        name: name || bom.name, bom_id: bomId,
-        product_item_id: bom.product_item_id,
-        quantity_built: quantityBuilt,
-        unit_cost: null, total_cost: null,
-        customer_po_number: customerPoNumber || null,
-        status: 'on_hold', notes: notes || null,
-        pending_details: JSON.stringify({
-          serialNumbers: serialNumbers || [], componentSerials: componentSerials || {},
-          componentOverrides: hasOverrides ? componentOverrides : [],
-        }),
-        ...dateColumn,
-        created_by: createdBy,
-      });
-      const savedAssembly = await req.db('mfg_assemblies').where({ id: assemblyId }).first();
-      req.io.to(req.company.slug).emit('mfg:assembly_created', mapAssembly(savedAssembly));
-      return res.json({ ...mapAssembly(savedAssembly), units: [], shortages });
+    let result;
+    try {
+      result = await req.db.transaction((trx) => saveAssemblyLine(trx, p, {
+        assemblyId, assemblyNumber, name: name || p.bom.name, customerPoNumber, notes,
+        allowOnHold, assemblyDate, dateColumn, createdBy,
+      }));
+    } catch (e) {
+      if (e.httpStatus) return res.status(e.httpStatus).json({ error: e.message, ...(e.extra || {}) });
+      throw e;
     }
 
+    await emitItemStock(req, result.updatedItemIds); // broadcast updated stock
+    const body = await assemblyCreateResponse(req.db, assemblyId, result.shortages);
+    const { units, shortages, ...assembly } = body;
+    req.io.to(req.company.slug).emit('mfg:assembly_created', assembly);
+    res.json(body);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── Batches: several BOMs in one go ───────────────────────────────────────────
+// One normal assembly per BOM line, all sharing mfg_assemblies.batch_id
+// (sql/patch_mfg_assemblies_batch.sql), so every per-assembly feature (edit,
+// build, reverse, units, serials, sales, traceability) works unchanged.
+
+const BATCH_MAX_LINES = 100;
+const BATCH_COLUMNS_MISSING = 'Assembly batches are not set up for this company yet — run sql/patch_mfg_assemblies_batch.sql on its database.';
+const batchColumnsByCompany = new Map();
+async function hasBatchColumns(req) {
+  const key = req.company?.slug;
+  if (batchColumnsByCompany.get(key)) return true;
+  const exists = await req.db.schema.hasColumn('mfg_assemblies', 'batch_id') && await req.db.schema.hasColumn('mfg_assemblies', 'batch_name');
+  if (exists) batchColumnsByCompany.set(key, true);
+  return exists;
+}
+
+// Next N assembly numbers after the latest one (ASM-0007, ASM-0008, ...).
+function nextAssemblyNumbers(lastAsm, count) {
+  const first = Number(nextAssemblyNumber(lastAsm).slice(4));
+  return Array.from({ length: count }, (_, i) => 'ASM-' + String(first + i).padStart(4, '0'));
+}
+
+// POST /api/:slug/manufacturing/assemblies/batch
+// Body: { name, assemblyDate, customerPoNumber, notes, allowOnHold,
+//         lines: [{ bomId, quantityBuilt, componentSerials, serialNumbers, componentOverrides }] }
+router.post('/assemblies/batch', async (req, res) => {
+  try {
+    const b = req.body || {};
+    const lines = Array.isArray(b.lines) ? b.lines : [];
+    if (!lines.length) return res.status(400).json({ error: 'Add at least one BOM line' });
+    if (lines.length > BATCH_MAX_LINES) return res.status(400).json({ error: `A batch can have at most ${BATCH_MAX_LINES} lines` });
+    if (!(await hasBatchColumns(req))) return res.status(503).json({ error: BATCH_COLUMNS_MISSING });
+    const batchName = String(b.name || '').trim() || null;
+    if (batchName && batchName.length > 200) return res.status(400).json({ error: 'Batch name must be 200 characters or fewer' });
+    const parsedDate = parseAssemblyDate(b.assemblyDate);
+    if (parsedDate.error) return res.status(400).json({ error: parsedDate.error });
+    const assemblyDate = parsedDate.date || localDateString();
+    const dateColumn = (await hasAssemblyDateColumn(req)) ? { assembly_date: assemblyDate } : {};
+    const createdBy = await requestUserId(req);
+    const allowOnHold = !!b.allowOnHold;
+
+    // ── Validate every line (all errors at once, nothing saved yet) ──
+    const errors = [];
+    const prepared = [];
+    for (const [i, line] of lines.entries()) {
+      const p = await prepareAssemblyLine(req, line);
+      if (p.error) errors.push({ lineNumber: i + 1, bomId: line?.bomId || null, error: p.error });
+      else prepared.push({ ...p, lineNumber: i + 1 });
+    }
+    // The same serial typed on two lines.
+    const seenUnit = new Map(); const seenComp = new Map();
+    for (const p of prepared) {
+      for (const sn of (Array.isArray(p.serialNumbers) ? p.serialNumbers : []).filter(Boolean)) {
+        if (seenUnit.has(sn)) errors.push({ lineNumber: p.lineNumber, bomId: p.bomId, error: `Serial number "${sn}" is also used on line ${seenUnit.get(sn)}` });
+        else seenUnit.set(sn, p.lineNumber);
+      }
+      for (const sn of Object.values(p.componentSerials || {}).flat().filter(Boolean)) {
+        if (seenComp.has(sn)) errors.push({ lineNumber: p.lineNumber, bomId: p.bomId, error: `Serial number "${sn}" is also used on line ${seenComp.get(sn)}` });
+        else seenComp.set(sn, p.lineNumber);
+      }
+    }
+    // Customer PO: must exist and include every line's BOM.
+    let po = null;
+    const poNumberGiven = String(b.customerPoNumber || '').trim();
+    if (poNumberGiven) {
+      po = await findCustomerPoByNumber(req.db, poNumberGiven);
+      if (!po) return res.status(400).json({ error: `Customer PO "${poNumberGiven}" was not found.` });
+      const poBomIds = new Set((await req.db('customer_purchase_order_items').where({ purchase_order_id: po.id })).map((l) => l.bom_id).filter(Boolean));
+      for (const p of prepared) {
+        if (!poBomIds.has(p.bomId)) errors.push({ lineNumber: p.lineNumber, bomId: p.bomId, error: `BOM "${p.bom.name}" is not on customer PO "${po.po_number}".` });
+      }
+    }
+    if (errors.length) {
+      errors.sort((x, y) => x.lineNumber - y.lineNumber);
+      return res.status(400).json({ error: errors.map((e) => `Line ${e.lineNumber}: ${e.error}`).join(' '), errors });
+    }
+
+    // ── Combined stock check across the whole batch ──
+    if (!allowOnHold) {
+      const need = new Map(); // componentItemId -> required
+      for (const p of prepared) {
+        for (const l of p.lines) need.set(l.component_item_id, (need.get(l.component_item_id) || 0) + Number(l.quantity_per_unit) * Number(p.quantityBuilt));
+      }
+      const shortages = [];
+      for (const [componentItemId, required] of need) {
+        const item = await req.db('inv_items').where({ id: componentItemId }).first();
+        const available = Number(item?.stock || 0);
+        if (available < required) shortages.push({ componentItemId, componentName: item?.name || componentItemId, required, available, missing: required - available });
+      }
+      if (shortages.length) {
+        const shortfallText = shortages.map(s => `${s.componentName}: need ${s.required}, have ${s.available}`).join('; ');
+        return res.status(400).json({ error: 'Not enough stock for this batch: ' + shortfallText, shortages });
+      }
+    }
+
+    // ── Save every line in ONE transaction ──
+    const batchId = 'batch_' + Date.now() + Math.random().toString(36).slice(2, 6);
+    const lastAsm = await req.db('mfg_assemblies').orderBy('created_at', 'desc').first();
+    const numbers = nextAssemblyNumbers(lastAsm, prepared.length);
+    const multi = prepared.length > 1;
+    const saved = []; // { p, assemblyId, shortages }
     const updatedItemIds = [];
+    try {
+      await req.db.transaction(async (trx) => {
+        for (const [i, p] of prepared.entries()) {
+          const assemblyId = 'asm_' + Date.now() + '_' + (i + 1);
+          const baseName = batchName || '';
+          const name = (multi && baseName ? `${baseName} – ${p.bom.name}` : (baseName || p.bom.name)).slice(0, 200);
+          const r = await saveAssemblyLine(trx, p, {
+            assemblyId, assemblyNumber: numbers[i], name, customerPoNumber: po ? po.po_number : null, notes: b.notes,
+            allowOnHold, assemblyDate, dateColumn, createdBy,
+            extraColumns: { batch_id: batchId, batch_name: batchName },
+          });
+          saved.push({ p, assemblyId, assemblyNumber: numbers[i], shortages: r.shortages });
+          updatedItemIds.push(...r.updatedItemIds);
+        }
+        if (po) await recomputeCustomerPoStatus(trx, po.id);
+      });
+    } catch (e) {
+      if (e.httpStatus) return res.status(e.httpStatus).json({ error: e.message, ...(e.extra || {}) });
+      throw e;
+    }
+
+    await emitItemStock(req, updatedItemIds);
+    const assemblies = [];
+    for (const s of saved) {
+      const body = await assemblyCreateResponse(req.db, s.assemblyId, s.shortages);
+      const { units, shortages, ...assembly } = body;
+      req.io.to(req.company.slug).emit('mfg:assembly_created', assembly);
+      assemblies.push(body);
+    }
+    console.info(`[manufacturing] assembly batch ${batchId} "${batchName || ''}" created by user=${createdBy || 'unknown'} company=${req.company?.slug}: `
+      + saved.map((s) => `${s.assemblyNumber}(${s.shortages.length ? 'on_hold' : 'built'})`).join(', '));
+    res.json({
+      batchId, batchName,
+      assemblies,
+      built: saved.filter((s) => !s.shortages.length).map((s) => s.assemblyId),
+      onHold: saved.filter((s) => s.shortages.length).map((s) => s.assemblyId),
+      shortages: saved.filter((s) => s.shortages.length).map((s) => ({
+        lineNumber: s.p.lineNumber, assemblyId: s.assemblyId, assemblyNumber: s.assemblyNumber,
+        bomId: s.p.bomId, bomName: s.p.bom.name, components: s.shortages,
+      })),
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// GET /api/:slug/manufacturing/assemblies/batch/:batchId — every assembly in
+// the batch (reversed ones included, so the batch's history stays complete).
+router.get('/assemblies/batch/:batchId', async (req, res) => {
+  try {
+    if (!(await hasBatchColumns(req))) return res.status(503).json({ error: BATCH_COLUMNS_MISSING });
+    const rows = await req.db('mfg_assemblies').where({ batch_id: req.params.batchId }).orderBy('assembly_number', 'asc');
+    if (!rows.length) return res.status(404).json({ error: 'Batch not found' });
+    res.json({ batchId: req.params.batchId, batchName: rows[0].batch_name || null, assemblies: rows.map(mapAssembly) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// DELETE /api/:slug/manufacturing/assemblies/batch/:batchId — removes the
+// whole batch in ONE transaction using the per-assembly rules: an on-hold
+// assembly is deleted (DELETE /assemblies/:id), a built one is reversed
+// (POST /assemblies/:id/reverse: component stock returned, finished-good
+// lot/units removed), an already-reversed one is left as it is. Refused for
+// the whole batch if any unit of any of its assemblies was sold.
+router.delete('/assemblies/batch/:batchId', async (req, res) => {
+  try {
+    if (!(await hasBatchColumns(req))) return res.status(503).json({ error: BATCH_COLUMNS_MISSING });
+    const rows = await req.db('mfg_assemblies').where({ batch_id: req.params.batchId });
+    if (!rows.length) return res.status(404).json({ error: 'Batch not found' });
+    const builtIds = rows.filter((a) => a.status === 'completed').map((a) => a.id);
+    if (builtIds.length) {
+      const soldUnit = await req.db('mfg_assembly_units').whereIn('assembly_id', builtIds).where({ sold: 1 }).first();
+      if (soldUnit) {
+        const asm = rows.find((a) => a.id === soldUnit.assembly_id);
+        return res.status(400).json({ error: `Cannot delete this batch: units from ${asm.assembly_number} have been sold. Nothing was changed.` });
+      }
+    }
+
+    const deleted = []; const reversed = []; const skipped = []; const changedItemIds = [];
     await req.db.transaction(async (trx) => {
-      const consumeResult = await consumeForAssembly(trx, { requirements, quantityBuilt, componentSerials });
-      updatedItemIds.push(...consumeResult.updatedItemIds, bom.product_item_id);
-
-      await trx('mfg_assemblies').insert({
-        id: assemblyId, assembly_number: assemblyNumber,
-        name: name || bom.name, bom_id: bomId,
-        product_item_id: bom.product_item_id,
-        quantity_built: quantityBuilt,
-        unit_cost: consumeResult.unitCost, total_cost: consumeResult.totalCost,
-        customer_po_number: customerPoNumber || null,
-        status: 'completed', notes: notes || null,
-        ...dateColumn,
-        created_by: createdBy,
-      });
-
-      await createAssemblyOutputAndUnits(trx, {
-        assemblyId, assemblyNumber, bom, quantityBuilt, unitCost: consumeResult.unitCost, assemblyDate,
-        requirements, serialNumbers, distributionByComponent: consumeResult.distributionByComponent,
-        explicitSerialsByComponent: consumeResult.explicitSerialsByComponent,
-        fallbackQueueByComponent: consumeResult.fallbackQueueByComponent,
-        nextUnitNumberByComponent: consumeResult.nextUnitNumberByComponent,
-      });
+      for (const asm of rows) {
+        if (asm.status === 'on_hold') {
+          await trx('mfg_assemblies').where({ id: asm.id }).delete();
+          deleted.push(asm.id);
+        } else if (asm.status === 'completed') {
+          const r = await reverseAssemblyStock(trx, asm);
+          await trx('mfg_assemblies').where({ id: asm.id }).update({ status: 'reversed', updated_at: new Date() });
+          changedItemIds.push(asm.product_item_id, ...r.componentItemIds);
+          reversed.push(asm.id);
+        } else {
+          skipped.push(asm.id);
+        }
+      }
     });
 
-    // Broadcast updated stock
-    for (const itemId of [...new Set(updatedItemIds)]) {
-      const savedItem = await req.db('inv_items').where({ id: itemId }).first();
-      req.io.to(req.company.slug).emit('inv:item_updated', {
-        id: savedItem.id, stock: Number(savedItem.stock), name: savedItem.name,
-      });
+    await emitItemStock(req, changedItemIds);
+    for (const id of deleted) req.io.to(req.company.slug).emit('mfg:assembly_deleted', { id });
+    for (const id of reversed) {
+      const saved = await req.db('mfg_assemblies').where({ id }).first();
+      req.io.to(req.company.slug).emit('mfg:assembly_reversed', mapAssembly(saved));
     }
-
-    const savedAssembly = await req.db('mfg_assemblies').where({ id: assemblyId }).first();
-    const savedUnits = await req.db('mfg_assembly_units').where({ assembly_id: assemblyId }).orderBy('unit_number', 'asc');
-    req.io.to(req.company.slug).emit('mfg:assembly_created', mapAssembly(savedAssembly));
-    res.json({ ...mapAssembly(savedAssembly), units: savedUnits.map(mapAssemblyUnit), shortages: [] });
+    console.info(`[manufacturing] assembly batch ${req.params.batchId} removed company=${req.company?.slug}: deleted=${deleted.length} reversed=${reversed.length} skipped=${skipped.length}`);
+    res.json({ batchId: req.params.batchId, deleted, reversed, skipped });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

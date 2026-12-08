@@ -44,6 +44,8 @@ const mapAssembly = (r) => r && ({
   status: r.status, notes: r.notes,
   pendingDetails: parsePendingDetails(r.pending_details),
   builtAt: r.built_at || null,
+  // Set when created together with other BOMs (POST /assemblies/batch).
+  batchId: r.batch_id || null, batchName: r.batch_name || null,
   createdBy: r.created_by, createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
