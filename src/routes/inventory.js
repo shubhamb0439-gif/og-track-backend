@@ -310,9 +310,15 @@ async function reverseReturns(db, returns) {
 
 // ── Vendors ───────────────────────────────────────────────────────────────────
 
-// Vendor list, each gaining a real `totalValue` — the sum, across every PO
-// line ever placed with that vendor, of (unitCost*qty + freight + import),
-// converted to BASE_CURRENCY (INR) using that PO's own historical order-date
+// Vendor list, each gaining a real `totalValue` — the DELIVERED value across
+// every PO line ever placed with that vendor — and `orderedValue` (the old
+// figure, from ordered quantities, for reference). Per line, in the PO's own
+// currency, rounded to 2 decimals — exactly the Vendors page's "Delivered
+// Value" column (frontend invVendorLineValues):
+//   delivered = received × unitCost + (freight + import) × min(received / ordered, 1)
+//   ordered   = unitCost × ordered + freight + import
+// so a vendor's totalValue equals the sum of its Delivered Values (after
+// conversion). Both are converted to BASE_CURRENCY (INR) using that PO's own historical order-date
 // rate (same real-conversion approach already used when stock is actually
 // received — see utils/currencyConvert.js's own incident writeup). Vendors
 // are genuinely billed in a mix of currencies here, so summing raw numbers
@@ -335,23 +341,33 @@ router.get('/vendors', async (req, res) => {
       linesByPurchase.get(line.purchase_id).push(line);
     }
 
-    const totalsByVendor = new Map();
+    const num = (v) => { const x = Number(v); return Number.isFinite(x) ? x : 0; };
+    const round2 = (v) => Math.round(v * 100) / 100;
+    const deliveredTotals = new Map();
+    const orderedTotals = new Map();
     for (const purchase of purchases) {
       const poLines = linesByPurchase.get(purchase.id) || [];
       if (!poLines.length) continue;
       let rate;
       try { rate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date)); }
       catch { continue; } // couldn't price this PO — skip it rather than guess, don't fail the whole list
-      let subtotal = 0;
+      let delivered = 0;
+      let ordered = 0;
       for (const line of poLines) {
-        subtotal += (Number(line.unit_cost || 0) * Number(line.quantity_ordered || 0)
-          + Number(line.freight_cost || 0) + Number(line.import_charges || 0)) * rate;
+        const qtyOrdered = num(line.quantity_ordered);
+        const qtyReceived = Math.max(0, num(line.quantity_received));
+        const cost = num(line.unit_cost);
+        const charges = num(line.freight_cost) + num(line.import_charges);
+        const share = qtyOrdered > 0 ? Math.min(qtyReceived / qtyOrdered, 1) : 0;
+        delivered += round2(qtyReceived * cost + charges * share) * rate;
+        ordered += (cost * qtyOrdered + charges) * rate;
       }
-      totalsByVendor.set(purchase.vendor_id, (totalsByVendor.get(purchase.vendor_id) || 0) + subtotal);
+      deliveredTotals.set(purchase.vendor_id, (deliveredTotals.get(purchase.vendor_id) || 0) + delivered);
+      orderedTotals.set(purchase.vendor_id, (orderedTotals.get(purchase.vendor_id) || 0) + ordered);
     }
     for (const v of vendors) {
-      const total = totalsByVendor.get(v.id) || 0;
-      v.totalValue = Math.round(total * 100) / 100;
+      v.totalValue = round2(deliveredTotals.get(v.id) || 0);
+      v.orderedValue = round2(orderedTotals.get(v.id) || 0);
       v.totalValueCurrency = BASE_CURRENCY;
     }
     res.json(vendors);
