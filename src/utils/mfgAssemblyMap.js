@@ -22,7 +22,19 @@ function parsePendingDetails(raw) {
   }
 }
 
+// 'YYYY-MM-DD' from a DATE/DATETIME value (mssql returns DATE columns as UTC
+// midnight, so the UTC date is the stored date) or a date string.
+function toDateOnly(v) {
+  if (!v) return null;
+  if (v instanceof Date) return isNaN(v.getTime()) ? null : v.toISOString().slice(0, 10);
+  const s = String(v).slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+}
+
 const mapAssembly = (r) => r && ({
+  // assembly_date is the date the user picked; older rows saved before that
+  // column existed fall back to the date they were created.
+  assemblyDate: toDateOnly(r.assembly_date) || toDateOnly(r.created_at),
   id: r.id, assemblyNumber: r.assembly_number, name: r.name,
   bomId: r.bom_id, productItemId: r.product_item_id,
   quantityBuilt: Number(r.quantity_built),
@@ -35,4 +47,4 @@ const mapAssembly = (r) => r && ({
   createdBy: r.created_by, createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
-module.exports = { parsePendingDetails, mapAssembly };
+module.exports = { parsePendingDetails, mapAssembly, toDateOnly };

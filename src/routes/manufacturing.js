@@ -1,7 +1,70 @@
 const express = require('express');
 const router = express.Router();
 const { recomputeItemStock, consumeStockFIFO, createLot, distributeConsumptionAcrossUnits } = require('../utils/stockLots');
-const { parsePendingDetails, mapAssembly } = require('../utils/mfgAssemblyMap');
+const { parsePendingDetails, mapAssembly, toDateOnly } = require('../utils/mfgAssemblyMap');
+const { verifyToken } = require('../utils/auth');
+
+// ── Assembly date + created-by helpers ────────────────────────────────────────
+
+// Today's date on the server's local clock, as 'YYYY-MM-DD'.
+function localDateString(d = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+// Validates an assemblyDate from the request. Returns { date: 'YYYY-MM-DD' },
+// { date: null } when not given, or { error }. Kept as a plain string so it is
+// saved to the DATE column with no timezone conversion.
+function parseAssemblyDate(value) {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return { date: null };
+  const s = typeof value === 'string' ? value.trim() : '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  const d = m && new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (!m || d.getUTCFullYear() !== Number(m[1]) || d.getUTCMonth() !== Number(m[2]) - 1 || d.getUTCDate() !== Number(m[3])) {
+    return { error: 'Assembly date must be a valid date in YYYY-MM-DD format.' };
+  }
+  // Up to 1 day ahead of today is allowed for timezone differences.
+  if (s > localDateString(new Date(Date.now() + 24 * 60 * 60 * 1000))) {
+    return { error: 'Assembly date cannot be in the future.' };
+  }
+  return { date: s };
+}
+
+// dbo.mfg_assemblies.assembly_date is added by
+// sql/patch_mfg_assemblies_assembly_date.sql, which is run per
+// tenant database. Until it has been run on a tenant, assemblies there keep
+// working exactly as before (the date just isn't stored). A "yes" is cached
+// per company; a "no" is re-checked so the date starts saving as soon as the
+// patch is run, with no restart.
+const assemblyDateColumnByCompany = new Map();
+async function hasAssemblyDateColumn(req) {
+  const key = req.company?.slug;
+  if (assemblyDateColumnByCompany.get(key)) return true;
+  const exists = await req.db.schema.hasColumn('mfg_assemblies', 'assembly_date');
+  if (exists) assemblyDateColumnByCompany.set(key, true);
+  else console.warn(`[manufacturing] mfg_assemblies.assembly_date missing for company=${key} — run sql/patch_mfg_assemblies_assembly_date.sql`);
+  return exists;
+}
+
+// The logged-in user's id. These routes are mounted without requireAuth, so
+// req.user is never set; read the same Bearer token requireAuth verifies.
+// Only trusted if it is valid, belongs to this company, and the user exists
+// in this tenant's users table (created_by has a FK to dbo.users).
+async function requestUserId(req) {
+  let userId = req.user?.userId || req.auth?.userId || null;
+  if (!userId) {
+    const header = req.headers?.authorization || '';
+    if (!header.startsWith('Bearer ')) return null;
+    try {
+      const payload = verifyToken(header.slice(7));
+      if (payload.slug && req.company?.slug && payload.slug !== req.company.slug) return null;
+      userId = payload.userId || null;
+    } catch { return null; }
+  }
+  if (!userId) return null;
+  const user = await req.db('users').where({ id: userId }).first();
+  return user ? userId : null;
+}
 
 async function nextSerialUnitNumber(db, itemId) {
   const last = await db('inv_purchase_serial_units').where({ item_id: itemId }).orderBy('unit_number', 'desc').first();
@@ -502,7 +565,12 @@ router.get('/assemblies', async (req, res) => {
     // on-hold feature's own requirement.
     let q = req.db('mfg_assemblies');
     if (!req.query.includeReversed) q = q.whereNot({ status: 'reversed' });
-    const rows = await q.orderBy('created_at', 'desc');
+    // Newest assembly date first, then newest created. Rows without an
+    // assembly_date sort by the date they were created (same as the
+    // assemblyDate they show).
+    const rows = await (await hasAssemblyDateColumn(req)
+      ? q.orderByRaw('COALESCE(assembly_date, CAST(created_at AS DATE)) DESC, created_at DESC')
+      : q.orderBy('created_at', 'desc'));
 
     // Batched shortage calc for every on_hold row — ONE query for all their
     // BOM lines' components' stock, not one query per assembly.
@@ -888,7 +956,7 @@ async function consumeForAssembly(trx, { requirements, quantityBuilt, componentS
 // feeds into. Called AFTER the mfg_assemblies row already exists in this
 // transaction (see consumeForAssembly's doc comment for why).
 async function createAssemblyOutputAndUnits(trx, {
-  assemblyId, assemblyNumber, bom, quantityBuilt, unitCost, requirements, serialNumbers,
+  assemblyId, assemblyNumber, bom, quantityBuilt, unitCost, assemblyDate, requirements, serialNumbers,
   distributionByComponent, explicitSerialsByComponent, fallbackQueueByComponent, nextUnitNumberByComponent,
 }) {
   const usedSerialUnitIds = [];
@@ -904,6 +972,8 @@ async function createAssemblyOutputAndUnits(trx, {
     lotRef: assemblyNumber,
     quantity: quantityBuilt,
     unitCost: unitCost,
+    // The assembly's date, as a plain 'YYYY-MM-DD' (no timezone shift).
+    receivedDate: assemblyDate || localDateString(),
     source: 'assembly',
     notes: `Built via assembly ${assemblyNumber}`,
   });
@@ -1041,6 +1111,11 @@ router.post('/assemblies', async (req, res) => {
     if (!bomId || !quantityBuilt || Number(quantityBuilt) <= 0) {
       return res.status(400).json({ error: 'bomId and a positive quantityBuilt are required' });
     }
+    const parsedDate = parseAssemblyDate(req.body.assemblyDate);
+    if (parsedDate.error) return res.status(400).json({ error: parsedDate.error });
+    const assemblyDate = parsedDate.date || localDateString();
+    const dateColumn = (await hasAssemblyDateColumn(req)) ? { assembly_date: assemblyDate } : {};
+    const createdBy = await requestUserId(req);
     const bom = await req.db('mfg_boms').where({ id: bomId }).first();
     if (!bom) return res.status(400).json({ error: 'BOM not found' });
 
@@ -1084,7 +1159,8 @@ router.post('/assemblies', async (req, res) => {
           serialNumbers: serialNumbers || [], componentSerials: componentSerials || {},
           componentOverrides: hasOverrides ? componentOverrides : [],
         }),
-        created_by: req.user?.userId || null,
+        ...dateColumn,
+        created_by: createdBy,
       });
       const savedAssembly = await req.db('mfg_assemblies').where({ id: assemblyId }).first();
       req.io.to(req.company.slug).emit('mfg:assembly_created', mapAssembly(savedAssembly));
@@ -1104,11 +1180,12 @@ router.post('/assemblies', async (req, res) => {
         unit_cost: consumeResult.unitCost, total_cost: consumeResult.totalCost,
         customer_po_number: customerPoNumber || null,
         status: 'completed', notes: notes || null,
-        created_by: req.user?.userId || null,
+        ...dateColumn,
+        created_by: createdBy,
       });
 
       await createAssemblyOutputAndUnits(trx, {
-        assemblyId, assemblyNumber, bom, quantityBuilt, unitCost: consumeResult.unitCost,
+        assemblyId, assemblyNumber, bom, quantityBuilt, unitCost: consumeResult.unitCost, assemblyDate,
         requirements, serialNumbers, distributionByComponent: consumeResult.distributionByComponent,
         explicitSerialsByComponent: consumeResult.explicitSerialsByComponent,
         fallbackQueueByComponent: consumeResult.fallbackQueueByComponent,
@@ -1142,6 +1219,12 @@ router.post('/assemblies/:id/build', async (req, res) => {
     if (asm.status === 'completed') return res.status(400).json({ error: 'This assembly has already been built.' });
     if (asm.status === 'reversed') return res.status(400).json({ error: 'This assembly was reversed and cannot be built.' });
 
+    // The build date: body.assemblyDate if given, else today.
+    const parsedDate = parseAssemblyDate(req.body?.assemblyDate);
+    if (parsedDate.error) return res.status(400).json({ error: parsedDate.error });
+    const assemblyDate = parsedDate.date || localDateString();
+    const dateColumn = (await hasAssemblyDateColumn(req)) ? { assembly_date: assemblyDate } : {};
+
     const bom = await req.db('mfg_boms').where({ id: asm.bom_id }).first();
     if (!bom) return res.status(400).json({ error: 'This assembly\'s BOM no longer exists — it cannot be built.' });
 
@@ -1171,11 +1254,12 @@ router.post('/assemblies/:id/build', async (req, res) => {
       await trx('mfg_assemblies').where({ id: asm.id }).update({
         status: 'completed', built_at: new Date(), updated_at: new Date(),
         unit_cost: consumeResult.unitCost, total_cost: consumeResult.totalCost,
+        ...dateColumn,
       });
 
       await createAssemblyOutputAndUnits(trx, {
         assemblyId: asm.id, assemblyNumber: asm.assembly_number, bom, quantityBuilt: asm.quantity_built,
-        unitCost: consumeResult.unitCost, requirements, serialNumbers: pending.serialNumbers,
+        unitCost: consumeResult.unitCost, assemblyDate, requirements, serialNumbers: pending.serialNumbers,
         distributionByComponent: consumeResult.distributionByComponent,
         explicitSerialsByComponent: consumeResult.explicitSerialsByComponent,
         fallbackQueueByComponent: consumeResult.fallbackQueueByComponent,
@@ -1297,10 +1381,25 @@ router.patch('/assemblies/:id', async (req, res) => {
     if (asm.status === 'reversed') return res.status(400).json({ error: 'This assembly was reversed and cannot be edited.' });
     const { name, notes, customerPoNumber, quantityBuilt } = req.body;
 
+    // assemblyDate is optional on edit: when given it is validated and saved,
+    // and (for a built assembly) its finished-good stock lots get the same date.
+    // When left out, the date is unchanged.
+    let newAssemblyDate = null;
+    if (req.body.assemblyDate !== undefined) {
+      const parsedDate = parseAssemblyDate(req.body.assemblyDate);
+      if (parsedDate.error) return res.status(400).json({ error: parsedDate.error });
+      if (!parsedDate.date) return res.status(400).json({ error: 'Assembly date cannot be empty.' });
+      newAssemblyDate = parsedDate.date;
+    }
+    const dateColumnExists = await hasAssemblyDateColumn(req);
+    // Date for any new finished-good lot this edit creates.
+    const lotDate = newAssemblyDate || toDateOnly(asm.assembly_date) || toDateOnly(asm.created_at) || localDateString();
+
     const simpleUpdates = { updated_at: new Date() };
     if (name !== undefined) simpleUpdates.name = name;
     if (notes !== undefined) simpleUpdates.notes = notes;
     if (customerPoNumber !== undefined) simpleUpdates.customer_po_number = customerPoNumber;
+    if (newAssemblyDate && dateColumnExists) simpleUpdates.assembly_date = newAssemblyDate;
 
     // An on-hold assembly hasn't consumed any stock yet — changing its
     // planned quantity is a plain field edit, never the stock-adjustment
@@ -1350,6 +1449,7 @@ router.patch('/assemblies/:id', async (req, res) => {
           const addedOutputLotId = await createLot(trx, {
             itemId: asm.product_item_id, lotRef: asm.assembly_number + '-adj',
             quantity: delta, unitCost: addedComponentCost / delta,
+            receivedDate: lotDate,
             source: 'assembly', notes: `Quantity increase on assembly ${asm.assembly_number}`,
           });
           await recomputeItemStock(trx, asm.product_item_id);
@@ -1414,7 +1514,15 @@ router.patch('/assemblies/:id', async (req, res) => {
       });
     }
 
-    await req.db('mfg_assemblies').where({ id: req.params.id }).update(simpleUpdates);
+    await req.db.transaction(async (trx) => {
+      await trx('mfg_assemblies').where({ id: req.params.id }).update(simpleUpdates);
+      // Keep this assembly's finished-good stock lots on the same date.
+      if (newAssemblyDate) {
+        const unitLots = await trx('mfg_assembly_units').where({ assembly_id: req.params.id }).select('output_lot_id');
+        const lotIds = [...new Set(unitLots.map((u) => u.output_lot_id).filter(Boolean))];
+        if (lotIds.length) await trx('inv_stock_lots').whereIn('id', lotIds).update({ received_date: newAssemblyDate });
+      }
+    });
     const saved = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
     req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(saved));
     res.json(mapAssembly(saved));
