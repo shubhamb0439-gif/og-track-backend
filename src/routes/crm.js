@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { computePoFulfilment, recomputeCustomerPoStatus } = require('../utils/poFulfilment');
 
 // ── Row mappers ────────────────────────────────────────────────────────────────
 const mapLead = (r) => r && ({
@@ -394,21 +395,42 @@ router.delete('/customers/:id', async (req, res) => {
 
 // ── Customer Purchase Orders ───────────────────────────────────────────────────
 
+// Merges a batch-computed { quantitySold, quantityDelivered, quantityRemaining }
+// onto one mapped PO item, overriding quantityFulfilled with the live
+// quantitySold so the response is self-consistent even if the stored
+// quantity_fulfilled column hasn't been refreshed yet (e.g. before the
+// one-time recalculation endpoint below has been run once).
+function withItemFulfilment(rawItem, itemFulfilment) {
+  const mapped = mapPOItem(rawItem);
+  const f = itemFulfilment.get(rawItem.id) || {
+    quantitySold: 0, quantityDelivered: 0,
+    quantityRemaining: Number(rawItem.bom_id ? rawItem.assembly_quantity : rawItem.quantity) || 0,
+  };
+  return { ...mapped, ...f, quantityFulfilled: f.quantitySold };
+}
+
 router.get('/customer-purchase-orders', async (req, res) => {
   try {
     let q = req.db('customer_purchase_orders');
     if (req.query.customerId) q = q.where({ customer_id: req.query.customerId });
     if (req.query.status) q = q.where({ status: req.query.status });
     const rows = await q.orderBy('order_date', 'desc');
+
+    // Fulfilment for every PO on this page is computed in one small, fixed
+    // batch of queries (see computePoFulfilment) — not one query per PO.
+    const fulfilmentByPo = await computePoFulfilment(req.db, rows);
+
     const enriched = await Promise.all(rows.map(async (po) => {
       const items = await req.db('customer_purchase_order_items').where({ purchase_order_id: po.id });
       const customer = await req.db('customers').where({ id: po.customer_id }).first();
+      const { fulfilment, itemFulfilment } = fulfilmentByPo.get(po.id) || { fulfilment: null, itemFulfilment: new Map() };
       const itemsWithBomName = await Promise.all(items.map(async (i) => {
+        const base = withItemFulfilment(i, itemFulfilment);
         if (i.bom_id) {
           const bom = await req.db('mfg_boms').where({ id: i.bom_id }).first();
-          return { ...mapPOItem(i), bomName: bom?.name || null };
+          return { ...base, bomName: bom?.name || null };
         }
-        return mapPOItem(i);
+        return base;
       }));
       return {
         ...mapPO(po),
@@ -416,6 +438,7 @@ router.get('/customer-purchase-orders', async (req, res) => {
         customerEmail: customer?.email || null,
         items: itemsWithBomName,
         totalQuantity: itemsWithBomName.reduce((s, i) => s + Number(i.assemblyQuantity || i.quantity || 0), 0),
+        fulfilment,
       };
     }));
     res.json(enriched);
@@ -427,7 +450,30 @@ router.get('/customer-purchase-orders/:id', async (req, res) => {
     const po = await req.db('customer_purchase_orders').where({ id: req.params.id }).first();
     if (!po) return res.status(404).json({ error: 'Purchase order not found' });
     const items = await req.db('customer_purchase_order_items').where({ purchase_order_id: po.id });
-    res.json({ ...mapPO(po), items: items.map(mapPOItem) });
+    const fulfilmentByPo = await computePoFulfilment(req.db, [po]);
+    const { fulfilment, itemFulfilment } = fulfilmentByPo.get(po.id);
+    res.json({ ...mapPO(po), items: items.map((i) => withItemFulfilment(i, itemFulfilment)), fulfilment });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// POST /api/:slug/crm/customer-purchase-orders/recalculate-fulfilment
+// One-time (safe to repeat) fix-up for existing data: recomputes
+// quantity_fulfilled on every PO's items and re-derives each PO's
+// open/fulfilled status from actual sold/delivered quantities, using the
+// corrected logic above. Run once after this deploy; harmless to run again
+// later (it's the exact same computation recomputeCustomerPoStatus already
+// does on every sale/delivery change, just swept across every existing PO
+// at once). Reads are batched; writes are still one small transaction per
+// PO, since each PO's own rows need their own update.
+router.post('/customer-purchase-orders/recalculate-fulfilment', async (req, res) => {
+  try {
+    const pos = await req.db('customer_purchase_orders').select('id');
+    for (const { id } of pos) {
+      await req.db.transaction(async (trx) => {
+        await recomputeCustomerPoStatus(trx, id);
+      });
+    }
+    res.json({ success: true, posRecalculated: pos.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { getActiveConnectionForCompany } = require('../zoho/zohoAuth');
 const zohoClient = require('../zoho/zohoClient');
+const { recomputeCustomerPoStatus } = require('../utils/poFulfilment');
 
 /**
  * Best-effort push of a just-created sale out to Zoho Books as a real
@@ -76,31 +77,10 @@ const mapDelivery = (r) => r && ({
   createdBy: r.created_by, createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
-// Recomputes a customer_purchase_order's status as a side effect of one of
-// its linked sales' delivery being (un)marked delivered. Only ever moves
-// between 'open'/'late' -> 'fulfilled' (once every linked sale has a
-// delivered delivery) and 'fulfilled' -> 'open' (once one no longer does) —
-// never touches a PO a human has manually set to 'closed'/'cancelled'.
-async function recomputeCustomerPoStatus(trx, poId) {
-  if (!poId) return;
-  const po = await trx('customer_purchase_orders').where({ id: poId }).first();
-  if (!po) return;
-
-  const linkedSales = await trx('sales').where({ customer_po_id: poId });
-  if (!linkedSales.length) return;
-
-  let allDelivered = true;
-  for (const sale of linkedSales) {
-    const delivery = await trx('deliveries').where({ sale_id: sale.id }).first();
-    if (!delivery || !delivery.delivered) { allDelivered = false; break; }
-  }
-
-  if (allDelivered && (po.status === 'open' || po.status === 'late')) {
-    await trx('customer_purchase_orders').where({ id: poId }).update({ status: 'fulfilled', updated_at: new Date() });
-  } else if (!allDelivered && po.status === 'fulfilled') {
-    await trx('customer_purchase_orders').where({ id: poId }).update({ status: 'open', updated_at: new Date() });
-  }
-}
+// recomputeCustomerPoStatus is now shared (src/utils/poFulfilment.js) — it
+// also keeps customer_purchase_order_items.quantity_fulfilled in sync, and
+// bases the fulfilled/open transition on actual sold/delivered QUANTITIES
+// per line rather than "every linked sale has some delivered delivery".
 
 // Helper: generate next sale number
 async function nextSaleNumber(db) {
@@ -295,6 +275,8 @@ router.post('/', async (req, res) => {
       // Update customer lifetime_value
       const { sum } = await trx('sales').where({ customer_id: customerId }).sum('total as sum').first();
       await trx('customers').where({ id: customerId }).update({ lifetime_value: sum || 0 });
+
+      await recomputeCustomerPoStatus(trx, customerPoId || null);
     });
 
     const saved = await req.db('sales').where({ id: saleId }).first();
@@ -318,13 +300,27 @@ router.post('/', async (req, res) => {
 router.patch('/:id', async (req, res) => {
   try {
     const b = req.body;
+    const existing = await req.db('sales').where({ id: req.params.id }).first();
+    if (!existing) return res.status(404).json({ error: 'Sale not found' });
+
     const updates = { updated_at: new Date() };
     if (b.notes !== undefined) updates.notes = b.notes;
     if (b.saleDate !== undefined) updates.sale_date = b.saleDate;
     if (b.customerPoId !== undefined) updates.customer_po_id = b.customerPoId;
-    await req.db('sales').where({ id: req.params.id }).update(updates);
+
+    // customerPoId can be reassigned here — both the PO being moved OFF of
+    // and the PO being moved ONTO need their fulfilment/status recomputed,
+    // not just the new one.
+    const oldPoId = existing.customer_po_id;
+    const newPoId = b.customerPoId !== undefined ? b.customerPoId : oldPoId;
+
+    await req.db.transaction(async (trx) => {
+      await trx('sales').where({ id: req.params.id }).update(updates);
+      await recomputeCustomerPoStatus(trx, oldPoId);
+      if (newPoId !== oldPoId) await recomputeCustomerPoStatus(trx, newPoId);
+    });
+
     const saved = await req.db('sales').where({ id: req.params.id }).first();
-    if (!saved) return res.status(404).json({ error: 'Sale not found' });
     req.io.to(req.company.slug).emit('sales:sale_updated', mapSale(saved));
     res.json(mapSale(saved));
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -335,18 +331,23 @@ router.delete('/:id', async (req, res) => {
     const sale = await req.db('sales').where({ id: req.params.id }).first();
     if (!sale) return res.status(404).json({ error: 'Sale not found' });
 
-    // Unmark all units as sold before deleting
     const saleItems = await req.db('sale_items').where({ sale_id: req.params.id });
-    for (const item of saleItems) {
-      await req.db('mfg_assembly_units').where({ id: item.assembly_unit_id }).update({ sold: 0 });
-      await req.db('inv_items').where({ id: item.item_id }).decrement('stock_sold', Number(item.quantity));
-    }
 
-    await req.db('delivery_items')
-      .whereIn('sale_item_id', saleItems.map(i => i.id)).delete();
-    await req.db('deliveries').where({ sale_id: req.params.id }).delete();
-    await req.db('sale_items').where({ sale_id: req.params.id }).delete();
-    await req.db('sales').where({ id: req.params.id }).delete();
+    await req.db.transaction(async (trx) => {
+      // Unmark all units as sold before deleting
+      for (const item of saleItems) {
+        await trx('mfg_assembly_units').where({ id: item.assembly_unit_id }).update({ sold: 0 });
+        await trx('inv_items').where({ id: item.item_id }).decrement('stock_sold', Number(item.quantity));
+      }
+
+      await trx('delivery_items')
+        .whereIn('sale_item_id', saleItems.map(i => i.id)).delete();
+      await trx('deliveries').where({ sale_id: req.params.id }).delete();
+      await trx('sale_items').where({ sale_id: req.params.id }).delete();
+      await trx('sales').where({ id: req.params.id }).delete();
+
+      await recomputeCustomerPoStatus(trx, sale.customer_po_id);
+    });
 
     // Recompute lifetime value
     const { sum } = await req.db('sales').where({ customer_id: sale.customer_id }).sum('total as sum').first();

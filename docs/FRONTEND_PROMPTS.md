@@ -4378,3 +4378,96 @@ adding this one new optional field.
    `componentOverrides` and behaves exactly as before this feature existed.
 8. Try adding the same component twice, or a zero/negative quantity -- confirm the submit (and/or
    the live preview call) is rejected with a clear error.
+
+---
+
+## 73. Customer PO fulfilment is now based on real quantities, with partial progress
+
+**Status: backend built and tested. No SQL change — the status CHECK constraint is unchanged
+(no 'partial' value is ever stored), and `quantity_fulfilled` already existed as a column, it
+was just never updated.** Previously a customer PO was marked "Fulfilled" the moment every
+linked sale had *any* delivered delivery, regardless of how many units that covered — a PO for
+50 units became "Fulfilled" after selling and delivering just 10. This is now based on actual
+sold/delivered quantities per line, with a real partial state exposed to the frontend.
+
+**No new fields are hidden behind a flag** — every existing caller of these endpoints
+automatically starts receiving the new fields below; nothing has to opt in.
+
+### Changed response shapes
+
+**`GET /api/:slug/crm/customer-purchase-orders`** and **`GET /customer-purchase-orders/:id`**
+— each PO gains a `fulfilment` object, and each item in `items[]` gains three new fields
+(`quantityFulfilled` is unchanged as a field name, but is now always accurate — it equals
+`quantitySold`):
+```json
+{
+  "id": "cpo_1", "poNumber": "PO-1042", "status": "open",
+  "fulfilment": {
+    "ordered": 50, "sold": 10, "delivered": 10, "remaining": 40,
+    "percent": 20, "state": "partial"
+  },
+  "items": [
+    {
+      "id": "cpoi_1", "bomId": "bom_1", "bomName": "...",
+      "assemblyQuantity": 50,
+      "quantityFulfilled": 10, "quantitySold": 10, "quantityDelivered": 10, "quantityRemaining": 40,
+      "unitPrice": ..., "lineTotal": ...
+    }
+  ]
+}
+```
+- `fulfilment.state` is `"open"` (nothing sold yet), `"partial"` (some progress but not fully
+  sold-and-delivered), or `"fulfilled"` (every line fully sold AND delivered) — for a PO a human
+  has set to `"closed"`/`"cancelled"`, `state` is just that same stored status, unchanged.
+- The stored `status` column itself still only ever contains `open`/`late`/`fulfilled`/`closed`/
+  `cancelled` (never `"partial"`) — `status` auto-flips to `"fulfilled"` only when
+  `fulfilment.state` is `"fulfilled"`, and back to `"open"` if it no longer is (closed/cancelled
+  are never auto-touched). Use `fulfilment.state`, not `status`, to show partial progress.
+
+**NEW one-time endpoint**, needed because existing data's `quantity_fulfilled`/`status` are
+currently wrong (always 0 / prematurely "Fulfilled"): `POST /api/:slug/crm/customer-purchase-orders/recalculate-fulfilment`
+— no body, response `{ "success": true, "posRecalculated": 12 }`. Safe to call more than once
+(it's the exact same recompute every sale/delivery change already triggers going forward, just
+swept across every existing PO once). Call this once per company after this deploys.
+
+### Frontend changes
+
+```
+1. Customer PO list/detail pages (CRM module): show real progress instead of just the raw
+   status badge. Suggested: a small badge/label using `fulfilment.state`
+   ("Open" / "Partial 10/50 (20%)" / "Fulfilled") -- build the "10/50" text from
+   `fulfilment.sold`/`fulfilment.ordered`, not from `status` alone. A simple progress bar using
+   `fulfilment.percent` works well here too.
+2. Per PO line, the same idea at a smaller scale: show `quantitySold`/`assemblyQuantity`
+   (e.g. "10 of 50 built & sold") and `quantityRemaining` if you want per-line detail.
+3. The Create Assembly "This assembly is for a Purchase Order" dropdown (prompt #71) and the
+   New Sale form's PO picker, if they already render `quantityFulfilled`/`assemblyQuantity`,
+   need NO code change at all -- they'll automatically show correct numbers once this backend
+   change is live, since they already read these exact field names.
+4. One masteradmin/ops action: a button that calls
+   POST /api/:slug/crm/customer-purchase-orders/recalculate-fulfilment once per company, to fix
+   up existing POs' numbers. Can be a plain "Recalculate fulfilment" button on the PO list page,
+   or just called once manually (curl/Postman) per company -- your call, it's safe to call
+   more than once either way.
+```
+
+### How to test
+
+1. Create a customer PO with one line ordering 50 units of a BOM.
+2. Confirm `GET /customer-purchase-orders/:id` shows
+   `fulfilment: { ordered: 50, sold: 0, delivered: 0, remaining: 50, percent: 0, state: "open" }`.
+3. Build and sell 10 units against that PO (sale linked via `customerPoId`). Confirm the PO now
+   shows `fulfilment: { ordered: 50, sold: 10, delivered: 0 or 10 depending on delivery, remaining: 40, percent: 20, state: "partial" }`
+   and `status` is still `"open"` (NOT "Fulfilled").
+4. Mark that sale's delivery as delivered. Confirm `fulfilment.delivered` becomes 10.
+5. Sell and deliver the remaining 40. Confirm `fulfilment` now shows
+   `sold: 50, delivered: 50, remaining: 0, percent: 100, state: "fulfilled"`, and `status` has
+   auto-flipped to `"fulfilled"`.
+6. Delete one of those sales. Confirm the PO's `status` flips back to `"open"` and
+   `fulfilment` recomputes correctly (not stuck at "fulfilled").
+7. On an existing (pre-this-deploy) PO with wrong/zero `quantityFulfilled`, call
+   `POST /customer-purchase-orders/recalculate-fulfilment` once, then re-fetch that PO and
+   confirm its numbers are now correct.
+8. Manually set a PO's `status` to `"closed"` or `"cancelled"` — confirm neither ever auto-flips
+   it back to `"open"`/`"fulfilled"` regardless of sales activity, and `fulfilment.state` just
+   mirrors that stored status.
