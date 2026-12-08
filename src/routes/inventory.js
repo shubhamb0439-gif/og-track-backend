@@ -3,6 +3,21 @@ const router = express.Router();
 const { recomputeItemStock, consumeStockFIFO, createLot } = require('../utils/stockLots');
 const { getHistoricalRate, getLatestRate, BASE_CURRENCY } = require('../utils/currencyConvert');
 const { mapAssembly, parsePendingDetails } = require('../utils/mfgAssemblyMap');
+const { findDuplicatePairs, findSimilarItems } = require('../utils/itemDuplicates');
+const { verifyToken } = require('../utils/auth');
+
+// Duplicate-item suggestions are cached per company for a few minutes (see
+// GET /items/duplicate-suggestions). Any successful change made through this
+// router (items, purchases, imports, ...) clears that company's cache so the
+// next request recomputes from fresh data.
+const DUPLICATE_CACHE_MS = 5 * 60 * 1000;
+const duplicateCache = new Map(); // company slug -> { at, pairs }
+router.use((req, res, next) => {
+  if (req.method !== 'GET' && !req.path.startsWith('/items/duplicate-suggestions')) {
+    res.on('finish', () => { if (res.statusCode < 400) duplicateCache.delete(req.company?.slug); });
+  }
+  next();
+});
 
 // ── Row mappers ────────────────────────────────────────────────────────────────
 const mapVendor = (r) => r && ({
@@ -481,6 +496,135 @@ router.get('/items/summary', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// ── Duplicate item suggestions ────────────────────────────────────────────────
+// Suggests items that are probably the same part, for the user to review and
+// merge or dismiss. Nothing is ever merged automatically. Scoring lives in
+// src/utils/itemDuplicates.js. Registered before GET /items/:id so these
+// paths are never read as an item id.
+
+const mapDuplicateItem = (r) => r && ({
+  id: r.id, itemCode: r.item_code, name: r.name, displayName: r.display_name,
+  itemGroup: r.item_group, itemClass: r.item_class, unit: r.unit,
+  stock: Number(r.stock || 0), serialTracked: !!r.serial_tracked,
+});
+const loadItemsForDuplicates = (db) => db('inv_items')
+  .select('id', 'item_code', 'name', 'display_name', 'unit', 'item_group', 'item_class', 'stock', 'serial_tracked');
+// Pairs are stored smaller id first, so (A,B) and (B,A) are the same pair.
+const orderedPair = (a, b) => (a < b ? [a, b] : [b, a]);
+
+// dbo.inv_item_duplicate_dismissals comes from
+// sql/patch_inv_item_duplicate_dismissals.sql (run per tenant). Cached once
+// it exists; until then suggestions work but nothing can be dismissed.
+const dismissalTableByCompany = new Map();
+async function hasDismissalTable(req) {
+  const key = req.company?.slug;
+  if (dismissalTableByCompany.get(key)) return true;
+  const exists = await req.db.schema.hasTable('inv_item_duplicate_dismissals');
+  if (exists) dismissalTableByCompany.set(key, true);
+  return exists;
+}
+const DISMISSAL_TABLE_MISSING = 'Dismissing suggestions is not set up for this company yet — run sql/patch_inv_item_duplicate_dismissals.sql on its database.';
+
+function readPairIds(req) {
+  const src = { ...(req.query || {}), ...(req.body || {}) };
+  const a = String(src.itemAId || '').trim();
+  const b = String(src.itemBId || '').trim();
+  if (!a || !b) return { error: 'itemAId and itemBId are required' };
+  if (a === b) return { error: 'Choose two different items' };
+  return { pair: orderedPair(a, b) };
+}
+
+// GET /items/duplicate-suggestions?minScore=0.6&limit=200
+router.get('/items/duplicate-suggestions', async (req, res) => {
+  try {
+    const minScore = req.query.minScore === undefined || req.query.minScore === '' ? 0.6 : Number(req.query.minScore);
+    if (!Number.isFinite(minScore) || minScore < 0 || minScore > 1) return res.status(400).json({ error: 'minScore must be a number between 0 and 1' });
+    const limit = req.query.limit === undefined || req.query.limit === '' ? 200 : Number(req.query.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) return res.status(400).json({ error: 'limit must be a whole number from 1 to 1000' });
+
+    const slug = req.company?.slug;
+    const items = await loadItemsForDuplicates(req.db);
+    let cached = duplicateCache.get(slug);
+    const fromCache = !!cached && Date.now() - cached.at < DUPLICATE_CACHE_MS;
+    if (!fromCache) {
+      const purchaseLines = await req.db('inv_purchase_items as pi')
+        .join('inv_purchases as p', 'p.id', 'pi.purchase_id')
+        .select('pi.item_id', 'pi.vendor_item_code', 'pi.unit_cost', 'p.vendor_id', 'p.currency');
+      cached = { at: Date.now(), pairs: findDuplicatePairs(items, purchaseLines, normalizeForMatch) };
+      duplicateCache.set(slug, cached);
+    }
+
+    const dismissed = new Set();
+    if (await hasDismissalTable(req)) {
+      for (const d of await req.db('inv_item_duplicate_dismissals').select('item_a_id', 'item_b_id')) dismissed.add(d.item_a_id + '|' + d.item_b_id);
+    }
+    const itemById = new Map(items.map((i) => [i.id, i]));
+    const visible = cached.pairs.filter((p) => p.score >= minScore
+      && itemById.has(p.itemAId) && itemById.has(p.itemBId)
+      && !dismissed.has(orderedPair(p.itemAId, p.itemBId).join('|')));
+
+    res.json({
+      pairs: visible.slice(0, limit).map((p) => ({
+        itemA: mapDuplicateItem(itemById.get(p.itemAId)), itemB: mapDuplicateItem(itemById.get(p.itemBId)),
+        score: p.score, confidence: p.confidence, reasons: p.reasons,
+      })),
+      total: visible.length, minScore, generatedAt: new Date(cached.at), fromCache,
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// POST /items/duplicate-suggestions/dismiss — { itemAId, itemBId }: "not duplicates".
+router.post('/items/duplicate-suggestions/dismiss', async (req, res) => {
+  try {
+    const { pair, error } = readPairIds(req);
+    if (error) return res.status(400).json({ error });
+    const found = await req.db('inv_items').whereIn('id', pair).select('id');
+    if (found.length !== 2) return res.status(404).json({ error: 'Item not found' });
+    if (!(await hasDismissalTable(req))) return res.status(503).json({ error: DISMISSAL_TABLE_MISSING });
+    try {
+      await req.db('inv_item_duplicate_dismissals').insert({
+        id: 'dupd_' + Date.now() + Math.random().toString(36).slice(2, 8),
+        item_a_id: pair[0], item_b_id: pair[1], dismissed_by: req.user?.userId || null,
+      });
+    } catch (e) {
+      if (!isImportUniqueViolation(e)) throw e; // already dismissed — fine
+    }
+    req.io.to(req.company.slug).emit('inv:duplicate_dismissed', { itemAId: pair[0], itemBId: pair[1] });
+    res.json({ itemAId: pair[0], itemBId: pair[1], dismissed: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// DELETE /items/duplicate-suggestions/dismiss?itemAId=..&itemBId=.. — undo.
+router.delete('/items/duplicate-suggestions/dismiss', async (req, res) => {
+  try {
+    const { pair, error } = readPairIds(req);
+    if (error) return res.status(400).json({ error });
+    if (!(await hasDismissalTable(req))) return res.status(503).json({ error: DISMISSAL_TABLE_MISSING });
+    const removed = await req.db('inv_item_duplicate_dismissals').where({ item_a_id: pair[0], item_b_id: pair[1] }).delete();
+    if (!removed) return res.status(404).json({ error: 'This pair was not dismissed' });
+    req.io.to(req.company.slug).emit('inv:duplicate_undismissed', { itemAId: pair[0], itemBId: pair[1] });
+    res.json({ itemAId: pair[0], itemBId: pair[1], dismissed: false });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// GET /items/similar?name=..&code=..&excludeId=.. — up to 5 existing items
+// that look like the given name/code (warning when adding/importing an item).
+router.get('/items/similar', async (req, res) => {
+  try {
+    const name = String(req.query.name || '').trim();
+    const code = String(req.query.code || '').trim();
+    if (!name && !code) return res.status(400).json({ error: 'name or code is required' });
+    const minScore = req.query.minScore === undefined || req.query.minScore === '' ? 0.5 : Number(req.query.minScore);
+    if (!Number.isFinite(minScore) || minScore < 0 || minScore > 1) return res.status(400).json({ error: 'minScore must be a number between 0 and 1' });
+    const excludeId = String(req.query.excludeId || '').trim();
+    const items = (await loadItemsForDuplicates(req.db)).filter((i) => i.id !== excludeId);
+    const matches = findSimilarItems({ name, code }, items, normalizeForMatch, { limit: 5, minScore });
+    res.json({
+      matches: matches.map((m) => ({ item: mapDuplicateItem(m.item), score: m.score, confidence: m.confidence, reasons: m.reasons })),
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 router.get('/items/:id', async (req, res) => {
   try {
     const row = await req.db('inv_items').where({ id: req.params.id }).first();
@@ -604,6 +748,339 @@ router.delete('/items/:id', async (req, res) => {
     req.io.to(req.company.slug).emit('inv:item_deleted', { id: req.params.id });
     res.json({ success: true });
   } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// ── Merge two items that are the same part ───────────────────────────────────
+// GET  /items/:id/merge-preview?into=<targetId>  — what would happen
+// POST /items/:id/merge  { intoItemId, confirm: true }  — do it
+// :id is the SOURCE (merged in and removed); the target is kept with its own
+// code/name/settings. Every row that points at the source is repointed to the
+// target in ONE transaction; stock lots are moved as they are, so FIFO
+// history and costs stay intact, then the target's stock/avg cost are
+// recomputed. Nothing is merged without an explicit confirm.
+
+// Every column that holds an inventory item id (see the merge report).
+// `optional` tables come from later patches and may be missing on a tenant.
+const ITEM_REFERENCES = [
+  { table: 'inv_stock_lots', column: 'item_id', label: 'Stock lots' },
+  { table: 'inv_purchase_items', column: 'item_id', label: 'Purchase order lines' },
+  { table: 'inv_purchase_serial_units', column: 'item_id', label: 'Serial numbers' },
+  { table: 'inv_stock_issues', column: 'item_id', label: 'Outward (issues)' },
+  { table: 'inv_stock_returns', column: 'item_id', label: 'Inward (returns)', optional: true },
+  { table: 'inv_stock_adjustments', column: 'item_id', label: 'Stock adjustments' },
+  { table: 'mfg_boms', column: 'product_item_id', label: 'BOMs (as finished good)' },
+  { table: 'mfg_bom_lines', column: 'component_item_id', label: 'BOM component lines' },
+  { table: 'mfg_assemblies', column: 'product_item_id', label: 'Assemblies (as finished good)' },
+  { table: 'mfg_assembly_items', column: 'component_item_id', label: 'Assembly component usage' },
+  { table: 'mfg_assembly_purchase_links', column: 'component_item_id', label: 'Assembly–purchase links', optional: true },
+  { table: 'customer_purchase_order_items', column: 'item_id', label: 'Customer PO lines' },
+  { table: 'sale_items', column: 'item_id', label: 'Sales lines' },
+];
+
+const mapMergeItem = (r) => r && ({
+  id: r.id, itemCode: r.item_code, name: r.name, itemGroup: r.item_group, itemClass: r.item_class,
+  unit: r.unit, stock: Number(r.stock || 0), stockSold: Number(r.stock_sold || 0),
+  avgCost: r.avg_cost != null ? Number(r.avg_cost) : null, serialTracked: !!r.serial_tracked,
+});
+const itemLabel = (r) => (r.item_code ? `${r.item_code} – ${r.name}` : r.name);
+const mergeChunks = (arr, n = 1000) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, (i + 1) * n));
+
+// Which optional tables exist on this tenant (cached per company).
+const mergeTablesByCompany = new Map();
+async function existingMergeTables(req) {
+  const key = req.company?.slug;
+  if (mergeTablesByCompany.has(key)) return mergeTablesByCompany.get(key);
+  const set = new Set();
+  for (const t of [...new Set([...ITEM_REFERENCES.map((r) => r.table), 'inv_item_duplicate_dismissals'])]) {
+    if (await req.db.schema.hasTable(t)) set.add(t);
+  }
+  // Only cache once everything is there, so a patch run later is picked up.
+  if (set.has('inv_stock_returns') && set.has('mfg_assembly_purchase_links') && set.has('inv_item_duplicate_dismissals')) mergeTablesByCompany.set(key, set);
+  return set;
+}
+
+// The logged-in user's name for the merge note (these routes don't require
+// a login; when the request carries a valid token for this company it's used).
+async function mergeUserName(req) {
+  let userId = req.user?.userId || req.auth?.userId || null;
+  if (!userId) {
+    const header = req.headers?.authorization || '';
+    if (header.startsWith('Bearer ')) {
+      try {
+        const payload = verifyToken(header.slice(7));
+        if (!payload.slug || !req.company?.slug || payload.slug === req.company.slug) userId = payload.userId || null;
+      } catch { /* not logged in */ }
+    }
+  }
+  if (!userId) return { userId: null, name: 'unknown user' };
+  const user = await req.db('users').where({ id: userId }).first();
+  return user ? { userId, name: user.name } : { userId: null, name: 'unknown user' };
+}
+
+// Everything the preview shows and the merge re-checks. Reads only.
+async function buildMergePlan(req, sourceId, targetId) {
+  if (!targetId) return { status: 400, error: 'Choose the item to merge into' };
+  if (sourceId === targetId) return { status: 400, error: "An item can't be merged into itself" };
+  const source = await req.db('inv_items').where({ id: sourceId }).first();
+  if (!source) return { status: 404, error: 'Item to merge not found' };
+  const target = await req.db('inv_items').where({ id: targetId }).first();
+  if (!target) return { status: 404, error: 'Item to merge into not found' };
+
+  const tables = await existingMergeTables(req);
+  const blockingErrors = [];
+  const warnings = [];
+  const clashes = [];
+  const block = (code, message) => blockingErrors.push({ code, message });
+  const warn = (code, message) => warnings.push({ code, message });
+
+  // ── Item settings ──
+  if (String(source.unit || '').trim().toLowerCase() !== String(target.unit || '').trim().toLowerCase()) {
+    block('DIFFERENT_UNITS', `The items use different units (${source.unit} vs ${target.unit}), so their stock can't be added together.`);
+  }
+  if (!!source.serial_tracked !== !!target.serial_tracked) {
+    block('SERIAL_TRACKING_DIFFERS', `${itemLabel(source.serial_tracked ? source : target)} is serial-tracked and ${itemLabel(source.serial_tracked ? target : source)} is not.`);
+  }
+  if ((source.item_group || '') !== (target.item_group || '')) warn('DIFFERENT_GROUP', `Different item groups ("${source.item_group || '-'}" vs "${target.item_group || '-'}"); the target's group is kept.`);
+  if ((source.item_class || '') !== (target.item_class || '')) warn('DIFFERENT_CLASS', `Different item classes ("${source.item_class || '-'}" vs "${target.item_class || '-'}"); the target's class is kept.`);
+
+  // ── Counts of rows to move ──
+  const moves = [];
+  for (const ref of ITEM_REFERENCES) {
+    if (!tables.has(ref.table)) continue;
+    const row = await req.db(ref.table).where({ [ref.column]: sourceId }).count({ n: '*' }).first();
+    const count = Number(row?.n || 0);
+    if (count) moves.push({ table: ref.table, column: ref.column, label: ref.label, count });
+  }
+
+  // ── BOMs ──
+  const sourceBom = await req.db('mfg_boms').where({ product_item_id: sourceId }).first();
+  const targetBom = await req.db('mfg_boms').where({ product_item_id: targetId }).first();
+  if (sourceBom && targetBom) {
+    block('BOTH_HAVE_BOM', `Both items are the finished good of a BOM ("${sourceBom.name}" and "${targetBom.name}") and an item can only have one BOM. Delete or change one of those BOMs first.`);
+  }
+  const lines = await req.db('mfg_bom_lines').whereIn('component_item_id', [sourceId, targetId]);
+  const bomIds = [...new Set(lines.map((l) => l.bom_id))];
+  const bomsById = new Map();
+  for (const ids of mergeChunks(bomIds)) for (const b of await req.db('mfg_boms').whereIn('id', ids)) bomsById.set(b.id, b);
+  const bomLineMerges = []; // [{ bomId, keepLineId, dropLineId, quantity }]
+  for (const bomId of bomIds) {
+    const bom = bomsById.get(bomId);
+    if (!bom) continue;
+    const s = lines.filter((l) => l.bom_id === bomId && l.component_item_id === sourceId);
+    const t = lines.filter((l) => l.bom_id === bomId && l.component_item_id === targetId);
+    if (s.length && t.length) {
+      const total = [...s, ...t].reduce((n, l) => n + Number(l.quantity_per_unit), 0);
+      bomLineMerges.push({ bomId, keepLineId: t[0].id, dropLineIds: [...s, ...t.slice(1)].map((l) => l.id), quantity: total });
+      const msg = `BOM "${bom.name}" uses both items; they become one line of ${total} per unit (${s.map((l) => Number(l.quantity_per_unit)).join(' + ')} + ${t.map((l) => Number(l.quantity_per_unit)).join(' + ')}).`;
+      warn('SAME_BOM', msg);
+      clashes.push({ type: 'bom_lines_combined', bomId, bomName: bom.name, quantityPerUnit: total, message: msg });
+    }
+  }
+  // A BOM would end up using its own finished good as a component.
+  for (const [fgBom, otherId] of [[sourceBom, targetId], [targetBom, sourceId]]) {
+    if (fgBom && lines.some((l) => l.bom_id === fgBom.id && l.component_item_id === otherId)) {
+      block('BOM_WOULD_USE_ITSELF', `BOM "${fgBom.name}" makes one of these items and uses the other as a component, so after merging it would use its own finished good. Remove that component line first.`);
+    }
+  }
+
+  // ── Assembly–purchase links: one row per (assembly, purchase, component) ──
+  const linkMerges = []; // [{ keepId, dropId, quantity }]
+  if (tables.has('mfg_assembly_purchase_links')) {
+    const links = await req.db('mfg_assembly_purchase_links').whereIn('component_item_id', [sourceId, targetId]);
+    for (const s of links.filter((l) => l.component_item_id === sourceId)) {
+      const t = links.find((l) => l.component_item_id === targetId && l.assembly_id === s.assembly_id && l.purchase_id === s.purchase_id);
+      if (!t) continue;
+      const quantity = s.quantity == null && t.quantity == null ? null : Number(s.quantity || 0) + Number(t.quantity || 0);
+      linkMerges.push({ keepId: t.id, dropId: s.id, quantity });
+      clashes.push({ type: 'purchase_links_combined', assemblyId: s.assembly_id, purchaseId: s.purchase_id, quantity, message: 'An assembly was linked to the same purchase for both items; the two links become one (quantities added).' });
+    }
+  }
+
+  // ── On-hold assembly plans (JSON) that mention the source ──
+  const pendingAssemblies = (await req.db('mfg_assemblies').whereNotNull('pending_details')
+    .where('pending_details', 'like', `%${sourceId}%`))
+    .filter((a) => { const p = parsePendingDetails(a.pending_details); return p && (p.componentOverrides.some((o) => o.componentItemId === sourceId) || p.componentSerials[sourceId]); });
+  if (pendingAssemblies.length) {
+    moves.push({ table: 'mfg_assemblies', column: 'pending_details', label: 'On-hold assembly plans', count: pendingAssemblies.length });
+  }
+
+  // ── Other things worth knowing ──
+  const purchaseLines = await req.db('inv_purchase_items').whereIn('item_id', [sourceId, targetId]).select('purchase_id', 'item_id');
+  const sharedPurchases = [...new Set(purchaseLines.filter((l) => l.item_id === sourceId).map((l) => l.purchase_id))]
+    .filter((pid) => purchaseLines.some((l) => l.item_id === targetId && l.purchase_id === pid));
+  if (sharedPurchases.length) {
+    warn('SAME_PURCHASE_ORDER', `${sharedPurchases.length} purchase order(s) have lines for both items; they stay as separate lines (each keeps its own receipts).`);
+  }
+  if (tables.has('customer_purchase_order_items')) {
+    const cpoLines = await req.db('customer_purchase_order_items').whereIn('item_id', [sourceId, targetId]).select('purchase_order_id', 'item_id');
+    const sharedCpo = [...new Set(cpoLines.filter((l) => l.item_id === sourceId).map((l) => l.purchase_order_id))]
+      .filter((pid) => cpoLines.some((l) => l.item_id === targetId && l.purchase_order_id === pid));
+    if (sharedCpo.length) warn('SAME_CUSTOMER_PO', `${sharedCpo.length} customer PO(s) have lines for both items; they stay as separate lines.`);
+  }
+  if (sourceBom && !targetBom) warn('BOM_MOVES', `BOM "${sourceBom.name}" will make ${itemLabel(target)} instead.`);
+  const serialCount = moves.find((m) => m.table === 'inv_purchase_serial_units')?.count || 0;
+  if (serialCount) warn('SERIALS_RENUMBERED', `${serialCount} serial number record(s) move to ${itemLabel(target)} and get unit numbers after its existing ones (the serial numbers themselves don't change).`);
+
+  // ── Stock after merge (from the remaining lots, same formula as recomputeItemStock) ──
+  const lots = await req.db('inv_stock_lots').whereIn('item_id', [sourceId, targetId]).andWhere('quantity_remaining', '>', 0);
+  const stockAfter = lots.reduce((n, l) => n + Number(l.quantity_remaining), 0);
+  const valueAfter = lots.reduce((n, l) => n + Number(l.quantity_remaining) * Number(l.unit_cost), 0);
+  const avgCostAfter = stockAfter > 0 ? Math.round((valueAfter / stockAfter) * 100) / 100 : null;
+  warn('STOCK_AFTER', `Stock after merge: ${stockAfter} ${target.unit || ''}`.trim());
+
+  return {
+    source, target, tables, blockingErrors, warnings, clashes, moves,
+    stockAfter, avgCostAfter, stockSoldAfter: Number(target.stock_sold || 0) + Number(source.stock_sold || 0),
+    sourceBom, bomLineMerges, linkMerges, pendingAssemblies, sharedPurchases,
+  };
+}
+
+function mergePreviewBody(plan) {
+  return {
+    source: mapMergeItem(plan.source),
+    target: mapMergeItem(plan.target),
+    canMerge: plan.blockingErrors.length === 0,
+    blockingErrors: plan.blockingErrors,
+    warnings: plan.warnings,
+    clashes: plan.clashes,
+    moves: plan.moves,
+    after: { stock: plan.stockAfter, avgCost: plan.avgCostAfter, stockSold: plan.stockSoldAfter },
+  };
+}
+
+router.get('/items/:id/merge-preview', async (req, res) => {
+  try {
+    const plan = await buildMergePlan(req, req.params.id, String(req.query.into || '').trim());
+    if (plan.error) return res.status(plan.status).json({ error: plan.error });
+    res.json(mergePreviewBody(plan));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+router.post('/items/:id/merge', async (req, res) => {
+  try {
+    const { intoItemId, confirm } = req.body || {};
+    if (confirm !== true) return res.status(400).json({ error: 'Merging can\'t be undone — send "confirm": true to merge.' });
+    const plan = await buildMergePlan(req, req.params.id, String(intoItemId || '').trim());
+    if (plan.error) return res.status(plan.status).json({ error: plan.error });
+    if (plan.blockingErrors.length) {
+      return res.status(400).json({ error: plan.blockingErrors.map((b) => b.message).join(' '), ...mergePreviewBody(plan) });
+    }
+    const { source, target, tables } = plan;
+    const sourceId = source.id; const targetId = target.id;
+    const who = await mergeUserName(req);
+    const today = (() => { const d = new Date(); const p = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; })();
+    const note = `Merged from ${itemLabel(source)} on ${today} by ${who.name}`;
+    const affectedBomIds = new Set();
+    const affectedPurchaseIds = new Set();
+    const affectedAssemblyIds = new Set();
+    const moved = {};
+
+    await req.db.transaction(async (trx) => {
+      // 1) Clashes first: BOMs with both items -> one line with the summed quantity.
+      for (const m of plan.bomLineMerges) {
+        await trx('mfg_bom_lines').where({ id: m.keepLineId }).update({ quantity_per_unit: m.quantity });
+        for (const ids of mergeChunks(m.dropLineIds)) await trx('mfg_bom_lines').whereIn('id', ids).delete();
+        affectedBomIds.add(m.bomId);
+      }
+      //    Assembly–purchase links for both items -> one link (quantities added).
+      for (const m of plan.linkMerges) {
+        await trx('mfg_assembly_purchase_links').where({ id: m.keepId }).update({ quantity: m.quantity });
+        await trx('mfg_assembly_purchase_links').where({ id: m.dropId }).delete();
+      }
+
+      // 2) Serial numbers: continue the target's unit numbering.
+      if (tables.has('inv_purchase_serial_units')) {
+        const last = await trx('inv_purchase_serial_units').where({ item_id: targetId }).orderBy('unit_number', 'desc').first();
+        let next = last ? Number(last.unit_number) + 1 : 1;
+        const units = await trx('inv_purchase_serial_units').where({ item_id: sourceId }).orderBy('unit_number', 'asc');
+        for (const u of units) await trx('inv_purchase_serial_units').where({ id: u.id }).update({ item_id: targetId, unit_number: next++ });
+        if (units.length) moved.inv_purchase_serial_units = units.length;
+      }
+
+      // 3) Every other reference: source -> target.
+      for (const ref of ITEM_REFERENCES) {
+        if (!tables.has(ref.table) || ref.table === 'inv_purchase_serial_units') continue;
+        if (ref.table === 'mfg_boms' || ref.table === 'mfg_bom_lines') {
+          const rows = await trx(ref.table).where({ [ref.column]: sourceId }).select(ref.table === 'mfg_boms' ? 'id' : 'bom_id');
+          rows.forEach((r) => affectedBomIds.add(r.id || r.bom_id));
+        }
+        if (ref.table === 'inv_purchase_items') {
+          (await trx(ref.table).where({ item_id: sourceId }).select('purchase_id')).forEach((r) => affectedPurchaseIds.add(r.purchase_id));
+        }
+        if (ref.table === 'mfg_assemblies') {
+          (await trx(ref.table).where({ product_item_id: sourceId }).select('id')).forEach((r) => affectedAssemblyIds.add(r.id));
+        }
+        const n = await trx(ref.table).where({ [ref.column]: sourceId }).update({ [ref.column]: targetId });
+        if (n) moved[ref.table] = (moved[ref.table] || 0) + Number(n);
+      }
+
+      // 4) On-hold assembly plans (JSON): component lists and typed serials.
+      for (const a of plan.pendingAssemblies) {
+        const p = parsePendingDetails(a.pending_details);
+        const overrides = [];
+        for (const o of p.componentOverrides) {
+          const id = o.componentItemId === sourceId ? targetId : o.componentItemId;
+          const existing = overrides.find((x) => x.componentItemId === id);
+          if (existing) existing.quantityPerUnit = Number(existing.quantityPerUnit) + Number(o.quantityPerUnit);
+          else overrides.push({ ...o, componentItemId: id });
+        }
+        const serials = { ...p.componentSerials };
+        if (serials[sourceId]) {
+          serials[targetId] = [...(serials[targetId] || []), ...serials[sourceId]];
+          delete serials[sourceId];
+        }
+        await trx('mfg_assemblies').where({ id: a.id }).update({ pending_details: JSON.stringify({ ...p, componentOverrides: overrides, componentSerials: serials }) });
+        affectedAssemblyIds.add(a.id);
+      }
+
+      // 5) "Not duplicates" dismissals that involve the source no longer apply.
+      if (tables.has('inv_item_duplicate_dismissals')) {
+        await trx('inv_item_duplicate_dismissals').where({ item_a_id: sourceId }).orWhere({ item_b_id: sourceId }).delete();
+      }
+
+      // 6) Target: keep its code/name/settings, add sold count and a note,
+      //    recompute stock + average cost from the (now combined) lots.
+      await trx('inv_items').where({ id: targetId }).update({
+        stock_sold: Number(target.stock_sold || 0) + Number(source.stock_sold || 0),
+        notes: target.notes ? `${target.notes}\n${note}` : note,
+        updated_at: new Date(),
+      });
+      await recomputeItemStock(trx, targetId);
+
+      // 7) Nothing points at the source any more — delete it.
+      await trx('inv_items').where({ id: sourceId }).delete();
+    });
+
+    console.info(`[inventory] item merge: ${sourceId} (${itemLabel(source)}) -> ${targetId} (${itemLabel(target)}) by user=${who.userId || 'unknown'} company=${req.company?.slug} at ${new Date().toISOString()}: moved=${JSON.stringify(moved)} clashes=${plan.clashes.length}`);
+
+    // Refresh everything that shows these rows.
+    const io = req.io.to(req.company.slug);
+    const savedTarget = await req.db('inv_items').where({ id: targetId }).first();
+    io.emit('inv:item_deleted', { id: sourceId });
+    io.emit('inv:item_updated', mapItem(savedTarget));
+    io.emit('inv:item_merged', { sourceId, targetId, bomIds: [...affectedBomIds], purchaseIds: [...affectedPurchaseIds], assemblyIds: [...affectedAssemblyIds] });
+    for (const ids of mergeChunks([...affectedPurchaseIds])) {
+      for (const p of await req.db('inv_purchases').whereIn('id', ids)) io.emit('inv:purchase_updated', mapPurchase(p));
+    }
+    for (const ids of mergeChunks([...affectedBomIds])) {
+      for (const b of await req.db('mfg_boms').whereIn('id', ids)) {
+        io.emit('mfg:bom_updated', { id: b.id, name: b.name, productItemId: b.product_item_id, notes: b.notes, createdAt: b.created_at, updatedAt: b.updated_at });
+      }
+    }
+    for (const ids of mergeChunks([...affectedAssemblyIds])) {
+      for (const a of await req.db('mfg_assemblies').whereIn('id', ids)) io.emit('mfg:assembly_updated', mapAssembly(a));
+    }
+
+    res.json({
+      merged: true,
+      sourceId,
+      target: mapItem(savedTarget),
+      moved: ITEM_REFERENCES.filter((r) => moved[r.table]).map((r) => ({ table: r.table, label: r.label, count: moved[r.table] })),
+      clashes: plan.clashes,
+      warnings: plan.warnings,
+      note,
+    });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.get('/items/:id/lots', async (req, res) => {
