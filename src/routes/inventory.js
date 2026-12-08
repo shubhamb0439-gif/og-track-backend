@@ -762,19 +762,19 @@ router.delete('/items/:id', async (req, res) => {
 // Every column that holds an inventory item id (see the merge report).
 // `optional` tables come from later patches and may be missing on a tenant.
 const ITEM_REFERENCES = [
-  { table: 'inv_stock_lots', column: 'item_id', label: 'Stock lots' },
-  { table: 'inv_purchase_items', column: 'item_id', label: 'Purchase order lines' },
-  { table: 'inv_purchase_serial_units', column: 'item_id', label: 'Serial numbers' },
-  { table: 'inv_stock_issues', column: 'item_id', label: 'Outward (issues)' },
-  { table: 'inv_stock_returns', column: 'item_id', label: 'Inward (returns)', optional: true },
-  { table: 'inv_stock_adjustments', column: 'item_id', label: 'Stock adjustments' },
-  { table: 'mfg_boms', column: 'product_item_id', label: 'BOMs (as finished good)' },
-  { table: 'mfg_bom_lines', column: 'component_item_id', label: 'BOM component lines' },
-  { table: 'mfg_assemblies', column: 'product_item_id', label: 'Assemblies (as finished good)' },
-  { table: 'mfg_assembly_items', column: 'component_item_id', label: 'Assembly component usage' },
-  { table: 'mfg_assembly_purchase_links', column: 'component_item_id', label: 'Assembly–purchase links', optional: true },
-  { table: 'customer_purchase_order_items', column: 'item_id', label: 'Customer PO lines' },
-  { table: 'sale_items', column: 'item_id', label: 'Sales lines' },
+  { key: 'stockLots', table: 'inv_stock_lots', column: 'item_id', label: 'Stock lots' },
+  { key: 'purchaseLines', table: 'inv_purchase_items', column: 'item_id', label: 'Purchase order lines' },
+  { key: 'serialUnits', table: 'inv_purchase_serial_units', column: 'item_id', label: 'Serial numbers' },
+  { key: 'issues', table: 'inv_stock_issues', column: 'item_id', label: 'Outward (issues)' },
+  { key: 'returns', table: 'inv_stock_returns', column: 'item_id', label: 'Inward (returns)', optional: true },
+  { key: 'adjustments', table: 'inv_stock_adjustments', column: 'item_id', label: 'Stock adjustments' },
+  { key: 'boms', table: 'mfg_boms', column: 'product_item_id', label: 'BOMs (as finished good)' },
+  { key: 'bomLines', table: 'mfg_bom_lines', column: 'component_item_id', label: 'BOM component lines' },
+  { key: 'assemblies', table: 'mfg_assemblies', column: 'product_item_id', label: 'Assemblies (as finished good)' },
+  { key: 'assemblyItems', table: 'mfg_assembly_items', column: 'component_item_id', label: 'Assembly component usage' },
+  { key: 'assemblyPurchaseLinks', table: 'mfg_assembly_purchase_links', column: 'component_item_id', label: 'Assembly–purchase links', optional: true },
+  { key: 'customerPoLines', table: 'customer_purchase_order_items', column: 'item_id', label: 'Customer PO lines' },
+  { key: 'saleLines', table: 'sale_items', column: 'item_id', label: 'Sales lines' },
 ];
 
 const mapMergeItem = (r) => r && ({
@@ -822,9 +822,9 @@ async function buildMergePlan(req, sourceId, targetId) {
   if (!targetId) return { status: 400, error: 'Choose the item to merge into' };
   if (sourceId === targetId) return { status: 400, error: "An item can't be merged into itself" };
   const source = await req.db('inv_items').where({ id: sourceId }).first();
-  if (!source) return { status: 404, error: 'Item to merge not found' };
+  if (!source) return { status: 400, error: 'Item to merge not found' };
   const target = await req.db('inv_items').where({ id: targetId }).first();
-  if (!target) return { status: 404, error: 'Item to merge into not found' };
+  if (!target) return { status: 400, error: 'Item to merge into not found' };
 
   const tables = await existingMergeTables(req);
   const blockingErrors = [];
@@ -849,7 +849,7 @@ async function buildMergePlan(req, sourceId, targetId) {
     if (!tables.has(ref.table)) continue;
     const row = await req.db(ref.table).where({ [ref.column]: sourceId }).count({ n: '*' }).first();
     const count = Number(row?.n || 0);
-    if (count) moves.push({ table: ref.table, column: ref.column, label: ref.label, count });
+    if (count) moves.push({ key: ref.key, table: ref.table, column: ref.column, label: ref.label, count });
   }
 
   // ── BOMs ──
@@ -901,7 +901,17 @@ async function buildMergePlan(req, sourceId, targetId) {
     .where('pending_details', 'like', `%${sourceId}%`))
     .filter((a) => { const p = parsePendingDetails(a.pending_details); return p && (p.componentOverrides.some((o) => o.componentItemId === sourceId) || p.componentSerials[sourceId]); });
   if (pendingAssemblies.length) {
-    moves.push({ table: 'mfg_assemblies', column: 'pending_details', label: 'On-hold assembly plans', count: pendingAssemblies.length });
+    moves.push({ key: 'onHoldPlans', table: 'mfg_assemblies', column: 'pending_details', label: 'On-hold assembly plans', count: pendingAssemblies.length });
+  }
+
+  // ── "Not duplicates" rows involving the source (deleted by the merge) ──
+  let dismissalCount = 0;
+  if (tables.has('inv_item_duplicate_dismissals')) {
+    const row = await req.db('inv_item_duplicate_dismissals').where({ item_a_id: sourceId }).orWhere({ item_b_id: sourceId }).count({ n: '*' }).first();
+    dismissalCount = Number(row?.n || 0);
+    if (dismissalCount) {
+      clashes.push({ type: 'duplicate_dismissals_removed', count: dismissalCount, message: `${dismissalCount} "not duplicates" mark(s) involving ${itemLabel(source)} are removed (that item no longer exists after the merge).` });
+    }
   }
 
   // ── Other things worth knowing ──
@@ -928,8 +938,15 @@ async function buildMergePlan(req, sourceId, targetId) {
   const avgCostAfter = stockAfter > 0 ? Math.round((valueAfter / stockAfter) * 100) / 100 : null;
   warn('STOCK_AFTER', `Stock after merge: ${stockAfter} ${target.unit || ''}`.trim());
 
+  // Every key always present (0 when nothing to move), e.g.
+  // { purchaseLines: 3, stockLots: 2, bomLines: 1, ... }.
+  const counts = Object.fromEntries(ITEM_REFERENCES.map((r) => [r.key, 0]));
+  for (const m of moves) counts[m.key] = m.count;
+  counts.onHoldPlans = counts.onHoldPlans || 0;
+  counts.duplicateDismissals = dismissalCount;
+
   return {
-    source, target, tables, blockingErrors, warnings, clashes, moves,
+    source, target, tables, blockingErrors, warnings, clashes, moves, counts,
     stockAfter, avgCostAfter, stockSoldAfter: Number(target.stock_sold || 0) + Number(source.stock_sold || 0),
     sourceBom, bomLineMerges, linkMerges, pendingAssemblies, sharedPurchases,
   };
@@ -943,6 +960,9 @@ function mergePreviewBody(plan) {
     blockingErrors: plan.blockingErrors,
     warnings: plan.warnings,
     clashes: plan.clashes,
+    counts: plan.counts,
+    stockAfterMerge: plan.stockAfter,
+    avgCostAfterMerge: plan.avgCostAfter,
     moves: plan.moves,
     after: { stock: plan.stockAfter, avgCost: plan.avgCostAfter, stockSold: plan.stockSoldAfter },
   };
@@ -1075,7 +1095,9 @@ router.post('/items/:id/merge', async (req, res) => {
       merged: true,
       sourceId,
       target: mapItem(savedTarget),
-      moved: ITEM_REFERENCES.filter((r) => moved[r.table]).map((r) => ({ table: r.table, label: r.label, count: moved[r.table] })),
+      counts: plan.counts,
+      stockAfterMerge: Number(savedTarget.stock || 0),
+      moved: ITEM_REFERENCES.filter((r) => moved[r.table]).map((r) => ({ key: r.key, table: r.table, label: r.label, count: moved[r.table] })),
       clashes: plan.clashes,
       warnings: plan.warnings,
       note,
