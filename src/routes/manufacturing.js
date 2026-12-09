@@ -4,6 +4,7 @@ const { recomputeItemStock, consumeStockFIFO, createLot, distributeConsumptionAc
 const { parsePendingDetails, mapAssembly, toDateOnly } = require('../utils/mfgAssemblyMap');
 const { verifyToken } = require('../utils/auth');
 const { recomputeCustomerPoStatus } = require('../utils/poFulfilment');
+const { documentCountsByAssembly, documentsForAssembly } = require('../utils/assemblyDocuments');
 
 // ── Assembly date + created-by helpers ────────────────────────────────────────
 
@@ -71,17 +72,6 @@ async function nextSerialUnitNumber(db, itemId) {
   const last = await db('inv_purchase_serial_units').where({ item_id: itemId }).orderBy('unit_number', 'desc').first();
   return last ? last.unit_number + 1 : 1;
 }
-
-// A document (PDF, photo, etc.) attached to an assembly — the file itself is
-// already uploaded via POST /api/:slug/upload (Azure Blob Storage) before
-// this row is ever created; this table just remembers it belongs to this
-// assembly. See sql/patch_mfg_assembly_documents.sql.
-const mapAssemblyDocument = (r) => r && ({
-  id: r.id, assemblyId: r.assembly_id,
-  fileUrl: r.file_url, fileName: r.file_name, fileType: r.file_type || null,
-  fileSize: r.file_size != null ? Number(r.file_size) : null,
-  createdBy: r.created_by, createdAt: r.created_at,
-});
 
 // Batched enrichment for a set of mfg_assembly_purchase_links rows (which may
 // belong to several different assemblies at once — see GET /assemblies below)
@@ -640,13 +630,13 @@ router.get('/assemblies', async (req, res) => {
 
     // Batched document count — every row (not just on_hold), ONE query for
     // the whole list, so the Assembly list can show a documents badge/button
-    // per row without a second round trip per assembly.
-    const documentCountByAssembly = new Map();
-    if (rows.length) {
-      const allIds = rows.map((r) => r.id);
-      const docs = await req.db('mfg_assembly_documents').whereIn('assembly_id', allIds).select('assembly_id');
-      for (const d of docs) documentCountByAssembly.set(d.assembly_id, (documentCountByAssembly.get(d.assembly_id) || 0) + 1);
-    }
+    // per row without a second round trip per assembly. Fails soft to 0 for
+    // every row (see utils/assemblyDocuments.js) rather than 500ing the
+    // whole list — a tenant whose DB hasn't had the documents patch run yet
+    // must still be able to load its Assembly page.
+    const documentCountByAssembly = await documentCountsByAssembly(req.db, rows.map((r) => r.id), {
+      onError: (e) => console.warn(`[manufacturing] GET /assemblies: document count lookup failed, defaulting to 0 (${e.message})`),
+    });
 
     res.json(rows.map((r) => {
       const mapped = mapAssembly(r);
@@ -804,9 +794,12 @@ router.get('/assemblies/:id', async (req, res) => {
     const linkedPurchases = (await enrichPurchaseLinks(req.db, links)).map(({ assemblyId, ...rest }) => rest);
 
     // Documents are shown regardless of status too — same reasoning as
-    // linked purchases above (history, not tied to build state).
-    const documents = (await req.db('mfg_assembly_documents').where({ assembly_id: asm.id }).orderBy('created_at', 'desc'))
-      .map(mapAssemblyDocument);
+    // linked purchases above (history, not tied to build state). Fails soft
+    // to [] (see utils/assemblyDocuments.js) rather than 500ing the whole
+    // assembly detail.
+    const documents = await documentsForAssembly(req.db, asm.id, {
+      onError: (e) => console.warn(`[manufacturing] GET /assemblies/:id: document lookup failed for ${asm.id}, defaulting to [] (${e.message})`),
+    });
 
     res.json({ ...mapAssembly(asm), units: unitsWithComponents, items: itemsEnriched, componentsUsed, shortages, readyToBuild, linkedPurchases, documents });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1636,8 +1629,7 @@ router.post('/assemblies/:id/documents', async (req, res) => {
     });
 
     const savedAssembly = await req.db('mfg_assemblies').where({ id: asm.id }).first();
-    const documents = (await req.db('mfg_assembly_documents').where({ assembly_id: asm.id }).orderBy('created_at', 'desc'))
-      .map(mapAssemblyDocument);
+    const documents = await documentsForAssembly(req.db, asm.id);
 
     req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(savedAssembly));
     res.json({ ...mapAssembly(savedAssembly), documents });
@@ -1655,8 +1647,7 @@ router.delete('/assemblies/:id/documents/:docId', async (req, res) => {
     await req.db('mfg_assembly_documents').where({ id: req.params.docId }).delete();
 
     const savedAssembly = await req.db('mfg_assemblies').where({ id: asm.id }).first();
-    const documents = (await req.db('mfg_assembly_documents').where({ assembly_id: asm.id }).orderBy('created_at', 'desc'))
-      .map(mapAssemblyDocument);
+    const documents = await documentsForAssembly(req.db, asm.id);
 
     req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(savedAssembly));
     res.json({ ...mapAssembly(savedAssembly), documents });
