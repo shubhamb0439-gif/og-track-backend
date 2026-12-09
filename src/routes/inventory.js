@@ -310,61 +310,68 @@ async function reverseReturns(db, returns) {
 
 // ── Vendors ───────────────────────────────────────────────────────────────────
 
-// Vendor list, each gaining a real `totalValue` — the DELIVERED value across
-// every PO line ever placed with that vendor — and `orderedValue` (the old
-// figure, from ordered quantities, for reference). Per line, in the PO's own
-// currency, rounded to 2 decimals — exactly the Vendors page's "Delivered
-// Value" column (frontend invVendorLineValues):
+// Shared by GET /vendors and GET /purchases/summary — per-vendor AND
+// company-wide delivered/ordered totals across every PO line ever placed.
+// Per line, in the PO's own currency, rounded to 2 decimals — exactly the
+// Vendors page's "Delivered Value" column (frontend invVendorLineValues):
 //   delivered = received × unitCost + (freight + import) × min(received / ordered, 1)
 //   ordered   = unitCost × ordered + freight + import
-// so a vendor's totalValue equals the sum of its Delivered Values (after
-// conversion). Both are converted to BASE_CURRENCY (INR) using that PO's own historical order-date
+// Both are converted to BASE_CURRENCY (INR) using that PO's own historical order-date
 // rate (same real-conversion approach already used when stock is actually
 // received — see utils/currencyConvert.js's own incident writeup). Vendors
 // are genuinely billed in a mix of currencies here, so summing raw numbers
 // across POs without converting first would silently add USD to EUR to INR.
 // A PO whose historical rate can't be fetched is skipped from the sum
 // (rather than guessed) and doesn't block the rest of the list from loading.
+async function computePurchaseValueTotals(db) {
+  const purchases = await db('inv_purchases');
+  const purchaseIds = purchases.map(p => p.id);
+  const lines = purchaseIds.length
+    ? await db('inv_purchase_items').whereIn('purchase_id', purchaseIds)
+    : [];
+  const linesByPurchase = new Map();
+  for (const line of lines) {
+    if (!linesByPurchase.has(line.purchase_id)) linesByPurchase.set(line.purchase_id, []);
+    linesByPurchase.get(line.purchase_id).push(line);
+  }
+
+  const num = (v) => { const x = Number(v); return Number.isFinite(x) ? x : 0; };
+  const round2 = (v) => Math.round(v * 100) / 100;
+  const deliveredTotals = new Map();
+  const orderedTotals = new Map();
+  let grandDelivered = 0;
+  let grandOrdered = 0;
+  for (const purchase of purchases) {
+    const poLines = linesByPurchase.get(purchase.id) || [];
+    if (!poLines.length) continue;
+    let rate;
+    try { rate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date)); }
+    catch { continue; } // couldn't price this PO — skip it rather than guess, don't fail the whole list
+    let delivered = 0;
+    let ordered = 0;
+    for (const line of poLines) {
+      const qtyOrdered = num(line.quantity_ordered);
+      const qtyReceived = Math.max(0, num(line.quantity_received));
+      const cost = num(line.unit_cost);
+      const charges = num(line.freight_cost) + num(line.import_charges);
+      const share = qtyOrdered > 0 ? Math.min(qtyReceived / qtyOrdered, 1) : 0;
+      delivered += round2(qtyReceived * cost + charges * share) * rate;
+      ordered += (cost * qtyOrdered + charges) * rate;
+    }
+    deliveredTotals.set(purchase.vendor_id, (deliveredTotals.get(purchase.vendor_id) || 0) + delivered);
+    orderedTotals.set(purchase.vendor_id, (orderedTotals.get(purchase.vendor_id) || 0) + ordered);
+    grandDelivered += delivered;
+    grandOrdered += ordered;
+  }
+  return { deliveredTotals, orderedTotals, grandDelivered: round2(grandDelivered), grandOrdered: round2(grandOrdered) };
+}
+
 router.get('/vendors', async (req, res) => {
   try {
     const rows = sortByCode(await req.db('inv_vendors'), 'vendor_code');
     const vendors = rows.map(mapVendor);
-
-    const purchases = await req.db('inv_purchases');
-    const purchaseIds = purchases.map(p => p.id);
-    const lines = purchaseIds.length
-      ? await req.db('inv_purchase_items').whereIn('purchase_id', purchaseIds)
-      : [];
-    const linesByPurchase = new Map();
-    for (const line of lines) {
-      if (!linesByPurchase.has(line.purchase_id)) linesByPurchase.set(line.purchase_id, []);
-      linesByPurchase.get(line.purchase_id).push(line);
-    }
-
-    const num = (v) => { const x = Number(v); return Number.isFinite(x) ? x : 0; };
     const round2 = (v) => Math.round(v * 100) / 100;
-    const deliveredTotals = new Map();
-    const orderedTotals = new Map();
-    for (const purchase of purchases) {
-      const poLines = linesByPurchase.get(purchase.id) || [];
-      if (!poLines.length) continue;
-      let rate;
-      try { rate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date)); }
-      catch { continue; } // couldn't price this PO — skip it rather than guess, don't fail the whole list
-      let delivered = 0;
-      let ordered = 0;
-      for (const line of poLines) {
-        const qtyOrdered = num(line.quantity_ordered);
-        const qtyReceived = Math.max(0, num(line.quantity_received));
-        const cost = num(line.unit_cost);
-        const charges = num(line.freight_cost) + num(line.import_charges);
-        const share = qtyOrdered > 0 ? Math.min(qtyReceived / qtyOrdered, 1) : 0;
-        delivered += round2(qtyReceived * cost + charges * share) * rate;
-        ordered += (cost * qtyOrdered + charges) * rate;
-      }
-      deliveredTotals.set(purchase.vendor_id, (deliveredTotals.get(purchase.vendor_id) || 0) + delivered);
-      orderedTotals.set(purchase.vendor_id, (orderedTotals.get(purchase.vendor_id) || 0) + ordered);
-    }
+    const { deliveredTotals, orderedTotals } = await computePurchaseValueTotals(req.db);
     for (const v of vendors) {
       v.totalValue = round2(deliveredTotals.get(v.id) || 0);
       v.orderedValue = round2(orderedTotals.get(v.id) || 0);
@@ -1890,6 +1897,21 @@ router.get('/purchases/all-items', async (req, res) => {
       });
     }
     res.json(byPurchase);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// GET /api/:slug/inventory/purchases/summary — company-wide purchase spend,
+// for the Ops Dashboard's "Total Spend" tile. Distinct from GET
+// /items/summary's totalStockValue (current stock × avg cost — what's still
+// on hand): this is the running total of money committed/spent across every
+// purchase order ever placed, regardless of what's since been consumed or
+// sold. Same delivered/ordered split and currency conversion as GET
+// /vendors (see computePurchaseValueTotals above), just summed company-wide
+// instead of grouped per vendor.
+router.get('/purchases/summary', async (req, res) => {
+  try {
+    const { grandDelivered, grandOrdered } = await computePurchaseValueTotals(req.db);
+    res.json({ totalSpend: grandDelivered, totalOrderedValue: grandOrdered, currency: BASE_CURRENCY, asOf: new Date() });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

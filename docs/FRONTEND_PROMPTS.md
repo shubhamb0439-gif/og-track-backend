@@ -4471,3 +4471,66 @@ swept across every existing PO once). Call this once per company after this depl
 8. Manually set a PO's `status` to `"closed"` or `"cancelled"` — confirm neither ever auto-flips
    it back to `"open"`/`"fulfilled"` regardless of sales activity, and `fulfilment.state` just
    mirrors that stored status.
+
+---
+
+## 74. Items page tile should show CURRENT stock value, not total purchase spend — move spend to Ops Dashboard
+
+**Status: backend needs no new logic for the stock-value fix — the correct endpoint already
+existed (`GET /items/summary`, unchanged). One new endpoint added for the spend figure.** On the
+Items page, the "Total Stock Value (at cost)" tile (₹17,81,34,030.84 in the screenshot) is
+actually showing the total value of everything ever **purchased** (ordered/delivered PO value,
+summed across every purchase order ever placed) — not the value of what's currently sitting in
+inventory. Those are two different numbers: a fully-consumed/sold item still counts toward
+"total ever purchased" forever, but should count as **zero** toward "value of stock on hand."
+
+**The fix is a data-source swap, not new backend work for the Items page:**
+- `GET /api/:slug/inventory/items/summary` already returns exactly "value of what's on hand":
+  ```json
+  { "totalItems": 473, "totalStockValue": 1234567.89, "asOf": "2026-12-09T..." }
+  ```
+  `totalStockValue` = sum over every item of `stock × avgCost` (today's stock on hand, valued at
+  each item's own weighted-average cost, already in INR). Whatever the Items page tile is
+  currently wired to (looks like a client-side sum of purchase-order line totals), point it at
+  this endpoint's `totalStockValue` instead.
+
+**New endpoint, for the Ops Dashboard's "Total Spend" tile (the number being removed from Items):**
+```
+GET /api/:slug/inventory/purchases/summary
+```
+```json
+{ "totalSpend": 17813403.84, "totalOrderedValue": 19500000.00, "currency": "INR", "asOf": "2026-12-09T..." }
+```
+- `totalSpend` = total **delivered** value across every PO line ever placed (what's actually
+  been received and paid for, in effect) — this is almost certainly the number you want for a
+  "Total Spend" tile.
+- `totalOrderedValue` = total **ordered** value (includes stuff still in transit/undelivered) —
+  keep this around in case Ops Dashboard wants an "On Order" or "Committed Spend" tile too, but
+  don't label it "Total Spend."
+- Both are converted to INR using each PO's own historical order-date FX rate (same approach the
+  Vendors page's "Delivered Value" column already uses), so this is safe to sum even though
+  vendors are billed in a mix of currencies.
+
+```
+Frontend changes:
+1. Items page: swap the "Total Stock Value (at cost)" tile's data source to
+   GET /api/:slug/inventory/items/summary's `totalStockValue` field (current stock × avg cost),
+   instead of whatever purchase-based sum it reads today. Keep the currency-toggle behavior the
+   same if it already converts this tile using GET /inventory/fx-rates.
+2. Ops Dashboard: add a "Total Spend" tile reading `totalSpend` from the new
+   GET /api/:slug/inventory/purchases/summary. Optionally add a second "On Order" / "Committed"
+   tile from the same response's `totalOrderedValue` if there's room for it.
+3. No change needed to the Vendors page — its per-vendor `totalValue`/`orderedValue` columns are
+   unchanged (same numbers as before, just now computed through a shared helper backend-side).
+```
+
+### How to test
+
+1. `GET /api/:slug/inventory/items/summary` — confirm `totalStockValue` is noticeably smaller
+   than the old Items-page tile number whenever meaningful stock has been sold/consumed (it
+   should reflect only what's on hand today).
+2. `GET /api/:slug/inventory/purchases/summary` — confirm `totalSpend` is close to (for an
+   INR-only tenant, exactly) the old Items-page tile number, since that's the same
+   all-time-purchases figure, just relabeled and relocated.
+3. Confirm `GET /api/:slug/inventory/vendors` still returns the same `totalValue`/`orderedValue`
+   per vendor as before this change (no regression from the shared-helper refactor).
