@@ -145,8 +145,8 @@ router.patch('/deliveries/:id', async (req, res) => {
       updates.delivered_date = b.delivered ? new Date() : null;
       // Mirror onto the sale, move inv_items.stock in lockstep with the
       // is_delivered transition, and recompute the linked customer PO's
-      // status (if any) — stock_sold is already incremented at sale
-      // creation time and must never be touched here. Guarded on an actual
+      // status (if any). ("Sold" figures are calculated from sale_items,
+      // so nothing to count here.) Guarded on an actual
       // 0->1 (or 1->0) transition so re-saving other delivery fields on an
       // already-delivered row never double-counts the stock movement or
       // re-triggers the PO recompute. Everything (including the delivery's
@@ -265,11 +265,9 @@ router.post('/', async (req, res) => {
           line_total: lineTotal,
         });
 
-        // Mark the unit as sold
+        // Mark the unit as sold. (The item's "Sold" figure is calculated
+        // from sale_items by GET /inventory/items — no counter to update.)
         await trx('mfg_assembly_units').where({ id: item.assemblyUnitId }).update({ sold: 1 });
-
-        // Decrement the product item's stock_sold
-        await trx('inv_items').where({ id: asm.product_item_id }).increment('stock_sold', Number(item.quantity || 1));
       }
 
       // Update customer lifetime_value
@@ -334,10 +332,11 @@ router.delete('/:id', async (req, res) => {
     const saleItems = await req.db('sale_items').where({ sale_id: req.params.id });
 
     await req.db.transaction(async (trx) => {
-      // Unmark all units as sold before deleting
+      // Unmark all units as sold before deleting — the exact reverse of
+      // create (which only marks them sold; "Sold" figures are calculated
+      // from sale_items, so deleting the rows below removes them from it).
       for (const item of saleItems) {
         await trx('mfg_assembly_units').where({ id: item.assembly_unit_id }).update({ sold: 0 });
-        await trx('inv_items').where({ id: item.item_id }).decrement('stock_sold', Number(item.quantity));
       }
 
       await trx('delivery_items')

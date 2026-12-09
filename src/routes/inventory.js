@@ -46,10 +46,84 @@ function stockAlert(item) {
   return null;
 }
 
-const mapItem = (r) => r && ({
+// ── Sold / used figures, calculated from the records ────────────────────────
+// (inv_items.stock_sold is no longer read or written: it was a running
+// counter that only moved on sales, missed Outward and customer returns, and
+// could drift for good after any mistake.)
+//   sold             = finished units sold through sales (sale_items.quantity
+//                      on the sold item)
+//                    + Outward sent to a customer (inv_stock_issues with a customer)
+//                    − Inward returned by a customer (inv_stock_returns with a customer)
+//                      never below 0. Outward with no customer (internal use /
+//                      scrap) and Inward from a vendor don't count.
+//   usedInAssemblies = quantity consumed as a component by COMPLETED
+//                      assemblies (on-hold ones consume nothing; reversed ones
+//                      are excluded).
+// Grouped sums: a fixed handful of queries however many items are asked for.
+const EMPTY_USAGE = Object.freeze({ soldViaSales: 0, soldViaOutward: 0, returnedByCustomers: 0, usedInAssemblies: 0, sold: 0 });
+const usageSchemaByCompany = new Map();
+async function usageSchema(req) {
+  const key = req.company?.slug;
+  if (usageSchemaByCompany.has(key)) return usageSchemaByCompany.get(key);
+  const s = {
+    issueCustomer: await req.db.schema.hasColumn('inv_stock_issues', 'customer_id'),
+    returns: await req.db.schema.hasTable('inv_stock_returns'),
+  };
+  if (s.issueCustomer && s.returns) usageSchemaByCompany.set(key, s); // cache once both patches are in
+  return s;
+}
+// Map(itemId -> usage) for the given item ids, or for every item when null.
+async function loadItemUsage(req, itemIds = null) {
+  const schema = await usageSchema(req);
+  const usage = new Map();
+  const of = (id) => {
+    if (!usage.has(id)) usage.set(id, { soldViaSales: 0, soldViaOutward: 0, returnedByCustomers: 0, usedInAssemblies: 0 });
+    return usage.get(id);
+  };
+  const ids = itemIds ? [...new Set(itemIds.filter(Boolean))] : null;
+  if (ids && !ids.length) return usage;
+  const chunks = ids ? Array.from({ length: Math.ceil(ids.length / 1000) }, (_, i) => ids.slice(i * 1000, (i + 1) * 1000)) : [null];
+  for (const chunk of chunks) {
+    const scoped = (q, col) => (chunk ? q.whereIn(col, chunk) : q);
+    for (const r of await scoped(req.db('sale_items').select('item_id').sum({ q: 'quantity' }).groupBy('item_id'), 'item_id')) {
+      of(r.item_id).soldViaSales += Number(r.q || 0);
+    }
+    if (schema.issueCustomer) {
+      for (const r of await scoped(req.db('inv_stock_issues').whereNotNull('customer_id').select('item_id').sum({ q: 'quantity' }).groupBy('item_id'), 'item_id')) {
+        of(r.item_id).soldViaOutward += Number(r.q || 0);
+      }
+    }
+    if (schema.returns) {
+      for (const r of await scoped(req.db('inv_stock_returns').whereNotNull('customer_id').select('item_id').sum({ q: 'quantity' }).groupBy('item_id'), 'item_id')) {
+        of(r.item_id).returnedByCustomers += Number(r.q || 0);
+      }
+    }
+    const used = req.db('mfg_assembly_items as ai').join('mfg_assemblies as a', 'a.id', 'ai.assembly_id')
+      .where('a.status', 'completed').select('ai.component_item_id as item_id').sum({ q: 'ai.quantity' }).groupBy('ai.component_item_id');
+    for (const r of await scoped(used, 'ai.component_item_id')) of(r.item_id).usedInAssemblies += Number(r.q || 0);
+  }
+  const r2 = (n) => Math.round(n * 100) / 100;
+  for (const u of usage.values()) {
+    u.soldViaSales = r2(u.soldViaSales); u.soldViaOutward = r2(u.soldViaOutward);
+    u.returnedByCustomers = r2(u.returnedByCustomers); u.usedInAssemblies = r2(u.usedInAssemblies);
+    u.sold = Math.max(0, r2(u.soldViaSales + u.soldViaOutward - u.returnedByCustomers));
+  }
+  return usage;
+}
+// One item, mapped with its calculated sold/used figures.
+async function mapItemWithUsage(req, row) {
+  if (!row) return row;
+  const usage = await loadItemUsage(req, [row.id]);
+  return mapItem(row, usage.get(row.id) || EMPTY_USAGE);
+}
+
+const mapItem = (r, u = EMPTY_USAGE) => r && ({
   id: r.id, itemCode: r.item_code, name: r.name, displayName: r.display_name,
   unit: r.unit, itemGroup: r.item_group, itemClass: r.item_class,
-  stock: Number(r.stock || 0), stockSold: Number(r.stock_sold || 0),
+  stock: Number(r.stock || 0),
+  // stockSold kept for compatibility — always equal to `sold`.
+  stockSold: u.sold, sold: u.sold, usedInAssemblies: u.usedInAssemblies,
+  soldBreakdown: { sales: u.soldViaSales, outwardToCustomers: u.soldViaOutward, customerReturns: u.returnedByCustomers },
   stockMin: Number(r.stock_min || 0), stockMax: Number(r.stock_max || 0),
   stockReorder: Number(r.stock_reorder || 0),
   avgCost: r.avg_cost != null ? Number(r.avg_cost) : null,
@@ -501,7 +575,8 @@ router.get('/items', async (req, res) => {
       q = q.whereRaw('(stock_min > 0 AND stock < stock_min) OR (stock_reorder > 0 AND stock <= stock_reorder)');
     }
     const rows = sortByCode(await q, 'item_code');
-    res.json(rows.map(mapItem));
+    const usage = await loadItemUsage(req); // grouped sums for every item at once
+    res.json(rows.map((r) => mapItem(r, usage.get(r.id) || EMPTY_USAGE)));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -652,7 +727,7 @@ router.get('/items/:id', async (req, res) => {
   try {
     const row = await req.db('inv_items').where({ id: req.params.id }).first();
     if (!row) return res.status(404).json({ error: 'Item not found' });
-    res.json(mapItem(row));
+    res.json(await mapItemWithUsage(req, row));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -672,8 +747,8 @@ router.post('/items', async (req, res) => {
       notes: notes || null, created_by: req.user?.userId || null,
     });
     const saved = await req.db('inv_items').where({ id }).first();
-    req.io.to(req.company.slug).emit('inv:item_created', mapItem(saved));
-    res.json(mapItem(saved));
+    req.io.to(req.company.slug).emit('inv:item_created', await mapItemWithUsage(req, saved));
+    res.json(await mapItemWithUsage(req, saved));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -695,8 +770,8 @@ router.patch('/items/:id', async (req, res) => {
     await req.db('inv_items').where({ id: req.params.id }).update(updates);
     const saved = await req.db('inv_items').where({ id: req.params.id }).first();
     if (!saved) return res.status(404).json({ error: 'Item not found' });
-    req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
-    res.json(mapItem(saved));
+    req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, saved));
+    res.json(await mapItemWithUsage(req, saved));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -800,9 +875,9 @@ const ITEM_REFERENCES = [
   { key: 'saleLines', table: 'sale_items', column: 'item_id', label: 'Sales lines' },
 ];
 
-const mapMergeItem = (r) => r && ({
+const mapMergeItem = (r, u = EMPTY_USAGE) => r && ({
   id: r.id, itemCode: r.item_code, name: r.name, itemGroup: r.item_group, itemClass: r.item_class,
-  unit: r.unit, stock: Number(r.stock || 0), stockSold: Number(r.stock_sold || 0),
+  unit: r.unit, stock: Number(r.stock || 0), stockSold: u.sold, sold: u.sold, usedInAssemblies: u.usedInAssemblies,
   avgCost: r.avg_cost != null ? Number(r.avg_cost) : null, serialTracked: !!r.serial_tracked,
 });
 const itemLabel = (r) => (r.item_code ? `${r.item_code} – ${r.name}` : r.name);
@@ -850,6 +925,9 @@ async function buildMergePlan(req, sourceId, targetId) {
   if (!target) return { status: 400, error: 'Item to merge into not found' };
 
   const tables = await existingMergeTables(req);
+  const usage = await loadItemUsage(req, [sourceId, targetId]);
+  const sourceUsage = usage.get(sourceId) || EMPTY_USAGE;
+  const targetUsage = usage.get(targetId) || EMPTY_USAGE;
   const blockingErrors = [];
   const warnings = [];
   const clashes = [];
@@ -970,15 +1048,20 @@ async function buildMergePlan(req, sourceId, targetId) {
 
   return {
     source, target, tables, blockingErrors, warnings, clashes, moves, counts,
-    stockAfter, avgCostAfter, stockSoldAfter: Number(target.stock_sold || 0) + Number(source.stock_sold || 0),
+    stockAfter, avgCostAfter, sourceUsage, targetUsage,
+    // After the merge every sale/Outward/return row points at the target, so
+    // its calculated "sold" is the two items' parts added together.
+    stockSoldAfter: Math.max(0, Math.round((sourceUsage.soldViaSales + targetUsage.soldViaSales
+      + sourceUsage.soldViaOutward + targetUsage.soldViaOutward
+      - sourceUsage.returnedByCustomers - targetUsage.returnedByCustomers) * 100) / 100),
     sourceBom, bomLineMerges, linkMerges, pendingAssemblies, sharedPurchases,
   };
 }
 
 function mergePreviewBody(plan) {
   return {
-    source: mapMergeItem(plan.source),
-    target: mapMergeItem(plan.target),
+    source: mapMergeItem(plan.source, plan.sourceUsage),
+    target: mapMergeItem(plan.target, plan.targetUsage),
     canMerge: plan.blockingErrors.length === 0,
     blockingErrors: plan.blockingErrors,
     warnings: plan.warnings,
@@ -1081,10 +1164,10 @@ router.post('/items/:id/merge', async (req, res) => {
         await trx('inv_item_duplicate_dismissals').where({ item_a_id: sourceId }).orWhere({ item_b_id: sourceId }).delete();
       }
 
-      // 6) Target: keep its code/name/settings, add sold count and a note,
-      //    recompute stock + average cost from the (now combined) lots.
+      // 6) Target: keep its code/name/settings, add a note, recompute stock +
+      //    average cost from the (now combined) lots. ("Sold" is calculated
+      //    from the moved sale/Outward/return rows, so nothing to add here.)
       await trx('inv_items').where({ id: targetId }).update({
-        stock_sold: Number(target.stock_sold || 0) + Number(source.stock_sold || 0),
         notes: target.notes ? `${target.notes}\n${note}` : note,
         updated_at: new Date(),
       });
@@ -1100,7 +1183,7 @@ router.post('/items/:id/merge', async (req, res) => {
     const io = req.io.to(req.company.slug);
     const savedTarget = await req.db('inv_items').where({ id: targetId }).first();
     io.emit('inv:item_deleted', { id: sourceId });
-    io.emit('inv:item_updated', mapItem(savedTarget));
+    io.emit('inv:item_updated', await mapItemWithUsage(req, savedTarget));
     io.emit('inv:item_merged', { sourceId, targetId, bomIds: [...affectedBomIds], purchaseIds: [...affectedPurchaseIds], assemblyIds: [...affectedAssemblyIds] });
     for (const ids of mergeChunks([...affectedPurchaseIds])) {
       for (const p of await req.db('inv_purchases').whereIn('id', ids)) io.emit('inv:purchase_updated', mapPurchase(p));
@@ -1117,7 +1200,7 @@ router.post('/items/:id/merge', async (req, res) => {
     res.json({
       merged: true,
       sourceId,
-      target: mapItem(savedTarget),
+      target: await mapItemWithUsage(req, savedTarget),
       counts: plan.counts,
       stockAfterMerge: Number(savedTarget.stock || 0),
       moved: ITEM_REFERENCES.filter((r) => moved[r.table]).map((r) => ({ key: r.key, table: r.table, label: r.label, count: moved[r.table] })),
@@ -1169,13 +1252,13 @@ router.post('/items/:id/adjust-stock', async (req, res) => {
     });
     await recomputeItemStock(req.db, req.params.id);
     const saved = await req.db('inv_items').where({ id: req.params.id }).first();
-    req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
+    req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, saved));
     // A positive adjustment means more of this item is now on the shelf —
     // an on-hold Manufacturing assembly waiting on this exact component may
     // now be buildable. A negative one only ever makes a shortage worse, so
     // never helps an on-hold assembly and is skipped.
     if (Number(delta) > 0) req.io.to(req.company.slug).emit('mfg:assemblies_stock_changed', { itemId: req.params.id });
-    res.json(mapItem(saved));
+    res.json(await mapItemWithUsage(req, saved));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1224,8 +1307,8 @@ router.post('/items/:id/issue', async (req, res) => {
     }
     await recomputeItemStock(req.db, req.params.id);
     const saved = await req.db('inv_items').where({ id: req.params.id }).first();
-    req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
-    res.json({ issueId, consumed, item: mapItem(saved) });
+    req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, saved));
+    res.json({ issueId, consumed, item: await mapItemWithUsage(req, saved) });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
@@ -1330,8 +1413,8 @@ router.post('/items/issue-batch', async (req, res) => {
       }
       await recomputeItemStock(req.db, line.itemId);
       const saved = await req.db('inv_items').where({ id: line.itemId }).first();
-      req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
-      results.push({ issueId, itemId: line.itemId, consumed, item: mapItem(saved) });
+      req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, saved));
+      results.push({ issueId, itemId: line.itemId, consumed, item: await mapItemWithUsage(req, saved) });
     }
     res.json({ batchId, results });
   } catch (e) { res.status(400).json({ error: e.message }); }
@@ -1388,12 +1471,12 @@ router.post('/items/:id/receive-from-customer', async (req, res) => {
     });
     await recomputeItemStock(req.db, req.params.id);
     const saved = await req.db('inv_items').where({ id: req.params.id }).first();
-    req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
+    req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, saved));
     req.io.to(req.company.slug).emit('mfg:assemblies_stock_changed', { itemId: req.params.id });
     // Unit cost as actually stored on the new lot (same value GET /returns shows).
     const savedLot = await req.db('inv_stock_lots').where({ id: lotId }).select('unit_cost').first();
     const savedUnitCost = savedLot && savedLot.unit_cost != null ? Number(savedLot.unit_cost) : null;
-    res.json({ returnId, lotId, unitCost: savedUnitCost, item: mapItem(saved) });
+    res.json({ returnId, lotId, unitCost: savedUnitCost, item: await mapItemWithUsage(req, saved) });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
@@ -1459,8 +1542,8 @@ router.post('/items/receive-from-customer-batch', async (req, res) => {
       });
       await recomputeItemStock(req.db, line.itemId);
       const saved = await req.db('inv_items').where({ id: line.itemId }).first();
-      req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
-      results.push({ returnId, lotId, itemId: line.itemId, item: mapItem(saved) });
+      req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, saved));
+      results.push({ returnId, lotId, itemId: line.itemId, item: await mapItemWithUsage(req, saved) });
     }
     // Unit cost as actually stored on each new lot (same value GET /returns
     // shows) — one query for the whole batch.
@@ -1512,7 +1595,7 @@ router.delete('/issues/:id', async (req, res) => {
     if (!issue) return res.status(404).json({ error: 'Transaction not found' });
     await reverseIssues(req.db, [issue]);
     const saved = await req.db('inv_items').where({ id: issue.item_id }).first();
-    req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
+    req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, saved));
     req.io.to(req.company.slug).emit('inv:issue_deleted', { id: issue.id, batchId: issue.batch_id });
     res.json({ success: true });
   } catch (e) { res.status(400).json({ error: e.message }); }
@@ -1530,7 +1613,7 @@ router.delete('/issues/batch/:batchId', async (req, res) => {
     const touchedItemIds = await reverseIssues(req.db, issues);
     for (const itemId of touchedItemIds) {
       const saved = await req.db('inv_items').where({ id: itemId }).first();
-      req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
+      req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, saved));
     }
     req.io.to(req.company.slug).emit('inv:issue_deleted', { batchId: req.params.batchId });
     res.json({ success: true });
@@ -1545,7 +1628,7 @@ router.delete('/returns/:id', async (req, res) => {
     if (!ret) return res.status(404).json({ error: 'Transaction not found' });
     await reverseReturns(req.db, [ret]);
     const saved = await req.db('inv_items').where({ id: ret.item_id }).first();
-    req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
+    req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, saved));
     req.io.to(req.company.slug).emit('inv:return_deleted', { id: ret.id, batchId: ret.batch_id });
     res.json({ success: true });
   } catch (e) { res.status(400).json({ error: e.message }); }
@@ -1561,7 +1644,7 @@ router.delete('/returns/batch/:batchId', async (req, res) => {
     const touchedItemIds = await reverseReturns(req.db, returns);
     for (const itemId of touchedItemIds) {
       const saved = await req.db('inv_items').where({ id: itemId }).first();
-      req.io.to(req.company.slug).emit('inv:item_updated', mapItem(saved));
+      req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, saved));
     }
     req.io.to(req.company.slug).emit('inv:return_deleted', { batchId: req.params.batchId });
     res.json({ success: true });
@@ -1699,7 +1782,7 @@ router.patch('/issues/:id', async (req, res) => {
     const saved = await req.db('inv_stock_issues').where({ id: issue.id }).first();
     const savedItem = await req.db('inv_items').where({ id: issue.item_id }).first();
     const row = mapIssueRow(saved, savedItem);
-    req.io.to(req.company.slug).emit('inv:item_updated', mapItem(savedItem));
+    req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, savedItem));
     req.io.to(req.company.slug).emit('inv:issue_updated', row);
     res.json(row);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1799,7 +1882,7 @@ router.patch('/returns/:id', async (req, res) => {
     const savedItem = await req.db('inv_items').where({ id: ret.item_id }).first();
     const savedLot = saved.lot_id ? await req.db('inv_stock_lots').where({ id: saved.lot_id }).first() : null;
     const row = mapReturnRow(saved, savedItem, savedLot);
-    req.io.to(req.company.slug).emit('inv:item_updated', mapItem(savedItem));
+    req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, savedItem));
     req.io.to(req.company.slug).emit('inv:return_updated', row);
     res.json(row);
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -2927,7 +3010,7 @@ router.post('/purchases/:id/receive', async (req, res) => {
 
     for (const itemId of touchedItemIds) {
       const savedItem = await req.db('inv_items').where({ id: itemId }).first();
-      req.io.to(req.company.slug).emit('inv:item_updated', mapItem(savedItem));
+      req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, savedItem));
       req.io.to(req.company.slug).emit('mfg:assemblies_stock_changed', { itemId });
     }
     const saved = await req.db('inv_purchases').where({ id: req.params.id }).first();
@@ -3069,7 +3152,7 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
     const refreshedLines = await req.db('inv_purchase_items').where({ purchase_id: req.params.id });
     for (const itemId of touchedItemIds) {
       const savedItem = await req.db('inv_items').where({ id: itemId }).first();
-      req.io.to(req.company.slug).emit('inv:item_updated', mapItem(savedItem));
+      req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, savedItem));
     }
     for (const itemId of increasedItemIds) {
       req.io.to(req.company.slug).emit('mfg:assemblies_stock_changed', { itemId });
