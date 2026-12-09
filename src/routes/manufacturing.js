@@ -72,6 +72,17 @@ async function nextSerialUnitNumber(db, itemId) {
   return last ? last.unit_number + 1 : 1;
 }
 
+// A document (PDF, photo, etc.) attached to an assembly — the file itself is
+// already uploaded via POST /api/:slug/upload (Azure Blob Storage) before
+// this row is ever created; this table just remembers it belongs to this
+// assembly. See sql/patch_mfg_assembly_documents.sql.
+const mapAssemblyDocument = (r) => r && ({
+  id: r.id, assemblyId: r.assembly_id,
+  fileUrl: r.file_url, fileName: r.file_name, fileType: r.file_type || null,
+  fileSize: r.file_size != null ? Number(r.file_size) : null,
+  createdBy: r.created_by, createdAt: r.created_at,
+});
+
 // Batched enrichment for a set of mfg_assembly_purchase_links rows (which may
 // belong to several different assemblies at once — see GET /assemblies below)
 // into the shape the frontend actually wants: real PO number/vendor/status,
@@ -780,7 +791,12 @@ router.get('/assemblies/:id', async (req, res) => {
     const links = await req.db('mfg_assembly_purchase_links').where({ assembly_id: asm.id });
     const linkedPurchases = (await enrichPurchaseLinks(req.db, links)).map(({ assemblyId, ...rest }) => rest);
 
-    res.json({ ...mapAssembly(asm), units: unitsWithComponents, items: itemsEnriched, componentsUsed, shortages, readyToBuild, linkedPurchases });
+    // Documents are shown regardless of status too — same reasoning as
+    // linked purchases above (history, not tied to build state).
+    const documents = (await req.db('mfg_assembly_documents').where({ assembly_id: asm.id }).orderBy('created_at', 'desc'))
+      .map(mapAssemblyDocument);
+
+    res.json({ ...mapAssembly(asm), units: unitsWithComponents, items: itemsEnriched, componentsUsed, shortages, readyToBuild, linkedPurchases, documents });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -1580,6 +1596,58 @@ router.delete('/assemblies/:id/purchase-links/:linkId', async (req, res) => {
     const purchase = await req.db('inv_purchases').where({ id: link.purchase_id }).first();
     if (purchase) req.io.to(req.company.slug).emit('inv:purchase_updated', mapPurchaseForSocket(purchase));
     res.json({ ...mapAssembly(savedAssembly), linkedPurchases });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// POST /api/:slug/manufacturing/assemblies/:id/documents — attach a document
+// (PDF, photo, etc.) that's already been uploaded via POST /api/:slug/upload.
+// Body: { fileUrl, fileName, fileType?, fileSize? } — exactly the shape that
+// upload endpoint returns, so the frontend can pass its response straight
+// through. Not restricted to on_hold/built status: unlike component/BOM
+// changes, attaching paperwork doesn't touch stock or cost and is always
+// safe, on any assembly at any time.
+router.post('/assemblies/:id/documents', async (req, res) => {
+  try {
+    const asm = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
+    if (!asm) return res.status(404).json({ error: 'Assembly not found' });
+
+    const { fileUrl, fileName, fileType, fileSize } = req.body;
+    if (!fileUrl) return res.status(400).json({ error: 'fileUrl is required' });
+    if (!fileName) return res.status(400).json({ error: 'fileName is required' });
+
+    const id = 'mad_' + Date.now() + Math.random().toString(36).slice(2, 6);
+    await req.db('mfg_assembly_documents').insert({
+      id, assembly_id: asm.id,
+      file_url: fileUrl, file_name: fileName,
+      file_type: fileType || null, file_size: fileSize != null ? Number(fileSize) : null,
+      created_by: req.user?.userId || null,
+    });
+
+    const savedAssembly = await req.db('mfg_assemblies').where({ id: asm.id }).first();
+    const documents = (await req.db('mfg_assembly_documents').where({ assembly_id: asm.id }).orderBy('created_at', 'desc'))
+      .map(mapAssemblyDocument);
+
+    req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(savedAssembly));
+    res.json({ ...mapAssembly(savedAssembly), documents });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// DELETE /api/:slug/manufacturing/assemblies/:id/documents/:docId
+router.delete('/assemblies/:id/documents/:docId', async (req, res) => {
+  try {
+    const asm = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
+    if (!asm) return res.status(404).json({ error: 'Assembly not found' });
+    const doc = await req.db('mfg_assembly_documents').where({ id: req.params.docId, assembly_id: req.params.id }).first();
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+
+    await req.db('mfg_assembly_documents').where({ id: req.params.docId }).delete();
+
+    const savedAssembly = await req.db('mfg_assemblies').where({ id: asm.id }).first();
+    const documents = (await req.db('mfg_assembly_documents').where({ assembly_id: asm.id }).orderBy('created_at', 'desc'))
+      .map(mapAssemblyDocument);
+
+    req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(savedAssembly));
+    res.json({ ...mapAssembly(savedAssembly), documents });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 

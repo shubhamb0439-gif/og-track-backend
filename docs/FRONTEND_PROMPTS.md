@@ -4534,3 +4534,84 @@ Frontend changes:
    all-time-purchases figure, just relabeled and relocated.
 3. Confirm `GET /api/:slug/inventory/vendors` still returns the same `totalValue`/`orderedValue`
    per vendor as before this change (no regression from the shared-helper refactor).
+
+---
+
+## 75. Assembly — "Add Document" button (attach PDFs/photos to an assembly)
+
+**Status: backend built and tested (79/80 tests pass, 1 pre-existing skip). SQL approved and run
+(`sql/patch_mfg_assembly_documents.sql`) — new table `mfg_assembly_documents`, nothing else
+changed.** Lets a user attach any number of documents (test reports, QC certs, delivery
+challans, PDFs, photos) to an assembly, on any assembly at any status (on-hold, built, even
+reversed) — documents are just paperwork, they never touch stock, cost, or quantities.
+
+**How it works:** upload the file first through the already-existing generic upload endpoint,
+then record it against the assembly:
+
+**1. Upload the file (existing endpoint, unchanged):**
+```
+POST /api/:slug/upload
+Content-Type: multipart/form-data, field name "file"
+```
+Response:
+```json
+{ "url": "https://.../tenant-uploads/acme/173...-ab12.pdf", "name": "QC-Report.pdf", "type": "application/pdf", "size": 284113 }
+```
+
+**2. Attach it to the assembly (NEW):**
+```
+POST /api/:slug/manufacturing/assemblies/:id/documents
+{ "fileUrl": "<url from step 1>", "fileName": "<name from step 1>", "fileType": "<type from step 1>", "fileSize": <size from step 1> }
+```
+Response: the full assembly object (same shape `GET /assemblies/:id` returns) plus the updated
+`documents` array:
+```json
+{ "...assembly fields...", "documents": [
+  { "id": "mad_...", "assemblyId": "asm_...", "fileUrl": "https://...", "fileName": "QC-Report.pdf",
+    "fileType": "application/pdf", "fileSize": 284113, "createdBy": "user_...", "createdAt": "2026-12-09T..." }
+] }
+```
+400 if `fileUrl` or `fileName` is missing; 404 if the assembly doesn't exist.
+
+**3. Remove a document (NEW):**
+```
+DELETE /api/:slug/manufacturing/assemblies/:id/documents/:docId
+```
+Same response shape as above (assembly + remaining `documents`). 404 if the assembly or that
+specific document doesn't exist.
+
+**4. `GET /api/:slug/manufacturing/assemblies/:id`** (existing endpoint) now also returns
+`documents` (same array shape as above, newest first) alongside the fields it already returns
+(`units`, `items`, `componentsUsed`, `shortages`, `readyToBuild`, `linkedPurchases`).
+
+```
+Frontend changes, on the Assembly detail/edit view:
+
+1. Add an "Add Document" button (e.g. near "Order all missing" / the component list, or as its
+   own section "Documents"). Clicking it opens a file picker (accept=".pdf,image/*" or leave
+   unrestricted — the backend doesn't restrict file type).
+2. On file selection: POST the file to /api/:slug/upload (multipart/form-data, field "file"),
+   then POST the returned { url, name, type, size } to
+   /api/:slug/manufacturing/assemblies/:id/documents as { fileUrl, fileName, fileType, fileSize }.
+   Show a brief uploading/progress state between the two calls.
+3. Render the assembly's `documents` list: file name (clickable -> opens fileUrl in a new tab),
+   file type/size, uploaded-by/date, and a remove (x) button per row that calls
+   DELETE /api/:slug/manufacturing/assemblies/:id/documents/:docId.
+4. This works identically whether the assembly is on-hold, built, or reversed -- don't hide or
+   disable the button based on assembly status.
+5. Listen for the existing `mfg:assembly_updated` socket event to keep the documents list in
+   sync if another user adds/removes a document while this assembly is open.
+```
+
+### How to test
+
+1. Open any assembly (on-hold or built). Click "Add Document", pick a PDF. Confirm it uploads and
+   appears in the documents list with the right file name.
+2. Refresh the page / re-fetch `GET /assemblies/:id` — confirm the document is still listed
+   (persisted, not just local state).
+3. Click the document's name/link — confirm it opens the actual uploaded file.
+4. Remove a document — confirm it disappears from the list and stays gone after a refresh.
+5. Add two documents to the same assembly — confirm both are listed, newest first.
+6. Try adding a document to an assembly in each status (on_hold, completed, reversed) — confirm
+   it works the same in all three (no "can't edit a reversed assembly" block, since documents
+   aren't an edit to the build itself).
