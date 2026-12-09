@@ -638,13 +638,25 @@ router.get('/assemblies', async (req, res) => {
       }
     }
 
+    // Batched document count — every row (not just on_hold), ONE query for
+    // the whole list, so the Assembly list can show a documents badge/button
+    // per row without a second round trip per assembly.
+    const documentCountByAssembly = new Map();
+    if (rows.length) {
+      const allIds = rows.map((r) => r.id);
+      const docs = await req.db('mfg_assembly_documents').whereIn('assembly_id', allIds).select('assembly_id');
+      for (const d of docs) documentCountByAssembly.set(d.assembly_id, (documentCountByAssembly.get(d.assembly_id) || 0) + 1);
+    }
+
     res.json(rows.map((r) => {
       const mapped = mapAssembly(r);
-      if (r.status !== 'on_hold') return { ...mapped, shortages: null, readyToBuild: null, linkedPurchases: null };
+      const documentCount = documentCountByAssembly.get(r.id) || 0;
+      if (r.status !== 'on_hold') return { ...mapped, shortages: null, readyToBuild: null, linkedPurchases: null, documentCount };
       const shortages = shortagesByAssembly.get(r.id) || [];
       return {
         ...mapped, shortages, readyToBuild: shortages.length === 0,
         linkedPurchases: (linkedPurchasesByAssembly.get(r.id) || []).map(({ assemblyId, ...rest }) => rest),
+        documentCount,
       };
     }));
   } catch (e) { res.status(500).json({ error: e.message }); }

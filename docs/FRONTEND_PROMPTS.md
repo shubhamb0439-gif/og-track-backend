@@ -4584,34 +4584,48 @@ specific document doesn't exist.
 `documents` (same array shape as above, newest first) alongside the fields it already returns
 (`units`, `items`, `componentsUsed`, `shortages`, `readyToBuild`, `linkedPurchases`).
 
-```
-Frontend changes, on the Assembly detail/edit view:
+**5. `GET /api/:slug/manufacturing/assemblies`** (the list endpoint) now also returns a
+`documentCount` (number, 0 if none) on every row — NOT the full `documents` array (that would mean
+fetching every document on every assembly just to render a list) — just enough to show a badge
+and know whether "no documents yet" vs "has documents."
 
-1. Add an "Add Document" button (e.g. near "Order all missing" / the component list, or as its
-   own section "Documents"). Clicking it opens a file picker (accept=".pdf,image/*" or leave
-   unrestricted — the backend doesn't restrict file type).
-2. On file selection: POST the file to /api/:slug/upload (multipart/form-data, field "file"),
-   then POST the returned { url, name, type, size } to
-   /api/:slug/manufacturing/assemblies/:id/documents as { fileUrl, fileName, fileType, fileSize }.
-   Show a brief uploading/progress state between the two calls.
-3. Render the assembly's `documents` list: file name (clickable -> opens fileUrl in a new tab),
-   file type/size, uploaded-by/date, and a remove (x) button per row that calls
-   DELETE /api/:slug/manufacturing/assemblies/:id/documents/:docId.
-4. This works identically whether the assembly is on-hold, built, or reversed -- don't hide or
-   disable the button based on assembly status.
-5. Listen for the existing `mfg:assembly_updated` socket event to keep the documents list in
-   sync if another user adds/removes a document while this assembly is open.
+```
+Frontend changes:
+
+1. Assembly LIST page: add a small "Add Document"/paperclip icon-button on each row (next to the
+   existing per-row actions). Clicking it, without navigating into the assembly, should:
+   a. Open a file picker.
+   b. POST the file to /api/:slug/upload, then POST the result to
+      /api/:slug/manufacturing/assemblies/:id/documents (same two-step flow as below).
+   c. Update that row's `documentCount` locally (or just refetch the list) and show a small badge
+      with the count (e.g. a "3" next to the paperclip, hidden/zero-state when documentCount is 0).
+   This is a quick-add shortcut — it does not need to show the existing documents list inline on
+   the row; viewing/removing individual documents stays in the detail/edit view (step 2 below).
+2. Assembly DETAIL/EDIT view: add a full "Documents" section (e.g. near "Order all missing" / the
+   component list) that:
+   a. Has its own "Add Document" button -> file picker -> same two-step upload-then-attach flow.
+   b. Renders the assembly's `documents` list: file name (clickable -> opens fileUrl in a new
+      tab), file type/size, uploaded-by/date, and a remove (x) button per row that calls
+      DELETE /api/:slug/manufacturing/assemblies/:id/documents/:docId.
+3. Both buttons work identically whether the assembly is on-hold, built, or reversed -- don't hide
+   or disable either one based on assembly status.
+4. Listen for the existing `mfg:assembly_updated` socket event to keep both the list's
+   `documentCount` badges and the detail view's documents list in sync when another user
+   adds/removes a document.
 ```
 
 ### How to test
 
-1. Open any assembly (on-hold or built). Click "Add Document", pick a PDF. Confirm it uploads and
-   appears in the documents list with the right file name.
-2. Refresh the page / re-fetch `GET /assemblies/:id` — confirm the document is still listed
-   (persisted, not just local state).
-3. Click the document's name/link — confirm it opens the actual uploaded file.
-4. Remove a document — confirm it disappears from the list and stays gone after a refresh.
-5. Add two documents to the same assembly — confirm both are listed, newest first.
-6. Try adding a document to an assembly in each status (on_hold, completed, reversed) — confirm
-   it works the same in all three (no "can't edit a reversed assembly" block, since documents
-   aren't an edit to the build itself).
+1. On the Assembly LIST page, click the paperclip/Add Document icon on any row, pick a PDF.
+   Confirm the row's badge count goes from 0 (or hidden) to 1 without navigating away from the
+   list.
+2. Open that same assembly's detail/edit view — confirm the document just added from the list row
+   shows up in its Documents section too (same underlying data, just two entry points).
+3. From the detail view, click "Add Document" and add a second file. Confirm both are listed,
+   newest first, and the list page's badge for that row now shows 2.
+4. Click a document's name/link — confirm it opens the actual uploaded file.
+5. Remove a document from the detail view — confirm it disappears from the list and the list
+   page's badge count decrements, both surviving a refresh.
+6. Try adding a document to an assembly in each status (on_hold, completed, reversed), from both
+   the list-row button and the detail view — confirm it works the same in all three (no "can't
+   edit a reversed assembly" block, since documents aren't an edit to the build itself).
