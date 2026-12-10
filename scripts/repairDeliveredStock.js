@@ -78,6 +78,7 @@ async function run() {
   console.log('');
 
   let anyErrors = false;
+  let totalValueRemoved = 0;
   for (const [itemId, deliveredQty] of deliveredQtyByItem) {
     const item = await db('inv_items').where({ id: itemId }).first();
     const name = item?.name || itemId;
@@ -94,11 +95,28 @@ async function run() {
     const lotsRemaining = lots.reduce((s, l) => s + Number(l.quantity_remaining), 0);
     const expectedAfter = lotsRemaining - deliveredQty;
 
+    // Simulate the same oldest-lot-first walk consumeStockFIFO will actually
+    // do, so the printed value impact is the REAL amount this will remove
+    // from "Total Stock Value (at cost)" — not an approximation off the
+    // item's single current avg_cost, since each lot it draws from can carry
+    // a different unit_cost.
+    const sortedLots = lots.slice().sort((a, b) => new Date(a.received_date) - new Date(b.received_date)
+      || new Date(a.created_at) - new Date(b.created_at));
+    let toTake = deliveredQty;
+    let valueImpact = 0;
+    for (const lot of sortedLots) {
+      if (toTake <= 0) break;
+      const take = Math.min(toTake, Number(lot.quantity_remaining));
+      valueImpact += take * Number(lot.unit_cost);
+      toTake -= take;
+    }
+
     console.log(`${name}:`);
     console.log(`  current stock:          ${Number(item?.stock || 0)}`);
     console.log(`  lots remaining (sum):   ${lotsRemaining}`);
     console.log(`  delivered qty:          ${deliveredQty}`);
     console.log(`  expected after repair:  ${expectedAfter}`);
+    console.log(`  value removed (at cost): ${valueImpact.toFixed(2)}`);
 
     if (expectedAfter < 0) {
       anyErrors = true;
@@ -106,6 +124,7 @@ async function run() {
       console.log('');
       continue;
     }
+    totalValueRemoved += valueImpact;
 
     if (apply) {
       try {
@@ -127,6 +146,7 @@ async function run() {
     console.log('');
   }
 
+  console.log(`Total value ${apply ? 'removed' : 'that WOULD be removed'} from "Total Stock Value (at cost)": ${totalValueRemoved.toFixed(2)}`);
   console.log(apply ? 'Repair complete.' : 'Dry run complete - review the numbers above, then re-run with --apply.');
   process.exit(anyErrors ? 1 : 0);
 }
