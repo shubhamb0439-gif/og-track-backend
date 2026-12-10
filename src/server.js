@@ -83,6 +83,16 @@ app.set('trust proxy', 1);
 
 app.use(helmet());
 app.use(cors({ origin: (origin, callback) => callback(null, isAllowedOrigin(origin)) }));
+// Cajo ROI calculator (cajo-roi.html). Registered BEFORE the global JSON
+// parser below because /send carries a base64 PDF that can exceed its 5 MB
+// limit — this route gets its own 10 MB parser instead. onlyRoiTenant
+// 404s every slug except ROI_TENANT_SLUG before any DB connection is opened.
+// Uses its own stand-password token, not OG Track login — see routes/roi.js.
+{
+  const { router: roiRoutes, onlyRoiTenant } = require('./routes/roi');
+  app.use('/api/:slug/roi', onlyRoiTenant, express.json({ limit: '10mb' }), resolveTenant, roiRoutes);
+}
+
 // `verify` stashes the raw request bytes on req.rawBody alongside the parsed
 // req.body — needed by routes/whatsapp.js to check Meta's X-Hub-Signature-256
 // header (HMAC is computed over the exact raw bytes, not the re-serialized
