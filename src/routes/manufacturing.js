@@ -638,15 +638,30 @@ router.get('/assemblies', async (req, res) => {
       onError: (e) => console.warn(`[manufacturing] GET /assemblies: document count lookup failed, defaulting to 0 (${e.message})`),
     });
 
+    // Batched unit-serial lookup — every row's assigned serial numbers (if
+    // any), so the list can show "ASM-0066 · SN12345" without a per-row
+    // round trip. on_hold rows simply have no units yet (empty array).
+    const serialsByAssembly = new Map();
+    const builtIds = rows.filter((r) => r.status !== 'on_hold').map((r) => r.id);
+    if (builtIds.length) {
+      const unitRows = await req.db('mfg_assembly_units').whereIn('assembly_id', builtIds)
+        .whereNotNull('serial_number').select('assembly_id', 'serial_number');
+      for (const u of unitRows) {
+        if (!serialsByAssembly.has(u.assembly_id)) serialsByAssembly.set(u.assembly_id, []);
+        serialsByAssembly.get(u.assembly_id).push(u.serial_number);
+      }
+    }
+
     res.json(rows.map((r) => {
       const mapped = mapAssembly(r);
       const documentCount = documentCountByAssembly.get(r.id) || 0;
-      if (r.status !== 'on_hold') return { ...mapped, shortages: null, readyToBuild: null, linkedPurchases: null, documentCount };
+      const serialNumbers = serialsByAssembly.get(r.id) || [];
+      if (r.status !== 'on_hold') return { ...mapped, shortages: null, readyToBuild: null, linkedPurchases: null, documentCount, serialNumbers };
       const shortages = shortagesByAssembly.get(r.id) || [];
       return {
         ...mapped, shortages, readyToBuild: shortages.length === 0,
         linkedPurchases: (linkedPurchasesByAssembly.get(r.id) || []).map(({ assemblyId, ...rest }) => rest),
-        documentCount,
+        documentCount, serialNumbers,
       };
     }));
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -704,12 +719,52 @@ router.get('/assemblies/shortages', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// Sale/delivery status per assembly unit, for traceability views — "sold"
+// (set the moment a sale is created, see routes/sales.js POST /) and
+// "delivered" (set only once that sale's delivery is confirmed) are
+// genuinely different moments, so both are surfaced rather than collapsing
+// to one status. Supplementary history info, not this unit's core identity,
+// so a failure here (e.g. an unexpected gap in the sales schema) degrades to
+// "no status known" for every unit instead of breaking the whole response —
+// same fail-soft reasoning as utils/assemblyDocuments.js.
+async function unitSaleStatusByUnit(db, unitIds, { onError } = {}) {
+  const map = new Map();
+  if (!unitIds.length) return map;
+  try {
+    const saleItems = await db('sale_items').whereIn('assembly_unit_id', unitIds);
+    if (!saleItems.length) return map;
+    const saleIds = [...new Set(saleItems.map((si) => si.sale_id))];
+    const sales = await db('sales').whereIn('id', saleIds);
+    const salesById = new Map(sales.map((s) => [s.id, s]));
+    const deliveries = await db('deliveries').whereIn('sale_id', saleIds);
+    const deliveryBySaleId = new Map(deliveries.map((d) => [d.sale_id, d]));
+    for (const si of saleItems) {
+      const sale = salesById.get(si.sale_id);
+      const delivery = deliveryBySaleId.get(si.sale_id);
+      map.set(si.assembly_unit_id, {
+        sold: true,
+        saleId: si.sale_id, saleNumber: sale?.sale_number || null,
+        delivered: !!delivery?.delivered,
+        deliveryNumber: delivery?.delivery_number || null,
+        deliveredDate: delivery?.delivered_date || null,
+      });
+    }
+  } catch (e) {
+    if (onError) onError(e);
+  }
+  return map;
+}
+const NO_SALE_STATUS = { sold: false, saleId: null, saleNumber: null, delivered: false, deliveryNumber: null, deliveredDate: null };
+
 router.get('/assemblies/:id', async (req, res) => {
   try {
     const asm = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
     if (!asm) return res.status(404).json({ error: 'Assembly not found' });
     const units = await req.db('mfg_assembly_units').where({ assembly_id: req.params.id }).orderBy('unit_number', 'asc');
     const items = await req.db('mfg_assembly_items').where({ assembly_id: req.params.id });
+    const saleStatusByUnit = await unitSaleStatusByUnit(req.db, units.map((u) => u.id), {
+      onError: (e) => console.warn(`[manufacturing] GET /assemblies/:id: unit sale/delivery status lookup failed, defaulting to none (${e.message})`),
+    });
 
     // Enrich each consumption row with the vendor that lot came from, for
     // the "Source" column in the Assembly page's expandable history.
@@ -776,7 +831,12 @@ router.get('/assemblies/:id', async (req, res) => {
           }
         }
       }
-      return { ...mapAssemblyUnit(u), componentsUsed };
+      // mfg_assembly_units.sold (mapAssemblyUnit's own `sold`) stays the
+      // authoritative flag — it's set/cleared transactionally by sales.js
+      // and must win even if this lookup ever disagrees; only the
+      // delivery/sale-number detail is layered on from the richer lookup.
+      const { sold: _sold, ...saleDetail } = saleStatusByUnit.get(u.id) || NO_SALE_STATUS;
+      return { ...mapAssemblyUnit(u), componentsUsed, ...saleDetail };
     });
 
     let shortages = null;
@@ -851,7 +911,19 @@ router.get('/units/:serial', async (req, res) => {
     if (!unit) return res.status(404).json({ error: 'No unit found with that serial number' });
     const asm = await req.db('mfg_assemblies').where({ id: unit.assembly_id }).first();
     const items = await req.db('mfg_assembly_items').where({ assembly_unit_id: unit.id });
-    res.json({ unit: mapAssemblyUnit(unit), assembly: mapAssembly(asm), components: items.map(mapAssemblyItem) });
+    const { sold: _sold, ...saleDetail } = (await unitSaleStatusByUnit(req.db, [unit.id], {
+      onError: (e) => console.warn(`[manufacturing] GET /units/:serial: unit sale/delivery status lookup failed, defaulting to none (${e.message})`),
+    })).get(unit.id) || NO_SALE_STATUS;
+    // Documents belong to the ASSEMBLY (a whole build), not the one unit, but
+    // surfaced here too so a traceability lookup by serial can show them
+    // without a second request. Fails soft to [] (see utils/assemblyDocuments.js).
+    const documents = await documentsForAssembly(req.db, asm.id, {
+      onError: (e) => console.warn(`[manufacturing] GET /units/:serial: document lookup failed for ${asm.id}, defaulting to [] (${e.message})`),
+    });
+    res.json({
+      unit: { ...mapAssemblyUnit(unit), ...saleDetail },
+      assembly: mapAssembly(asm), components: items.map(mapAssemblyItem), documents,
+    });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

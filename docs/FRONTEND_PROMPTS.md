@@ -4629,3 +4629,167 @@ Frontend changes:
 6. Try adding a document to an assembly in each status (on_hold, completed, reversed), from both
    the list-row button and the detail view — confirm it works the same in all three (no "can't
    edit a reversed assembly" block, since documents aren't an edit to the build itself).
+
+---
+
+## 76. BUG — Edit Assembly's "Swap" component reverts after Save Changes
+
+**Status: backend confirmed correct, no backend change needed — this is a frontend state bug.**
+`PATCH /api/:slug/manufacturing/assemblies/:id` already fully supports replacing the component
+list via `componentOverrides` (same contract as #72's Create Assembly editor) — I verified the
+whole path: when `componentOverrides` is sent, it's validated and saved into the assembly's
+`pending_details.componentOverrides`, and that saved value is what both the PATCH response and
+every later `GET /assemblies/:id` return (`pendingDetails.componentOverrides` in the JSON). There
+is no backend path that discards or reverts a swapped component once it's actually received in
+the request body.
+
+**So the bug is in the Edit Assembly modal's Save handler**, most likely one of:
+- The "Swap" picker updates a different piece of state than the one the Save handler reads from
+  when building the `componentOverrides` payload (e.g. it updates the component list that drives
+  the "WILL DRAW FROM" preview boxes, but Save serializes a separate/stale copy of the component
+  rows that never received the swap).
+- The Save handler's "did the list change from the original?" check (see #72 step 6 — "if
+  unchanged, don't send componentOverrides at all") is comparing against the wrong baseline in
+  Edit mode and wrongly concludes nothing changed, so it omits `componentOverrides` from the
+  PATCH body entirely — which makes the backend fall back to the assembly's previously-saved
+  list (the old, un-swapped one), exactly matching "reverts to the old part".
+
+```
+Debug the Edit Assembly "Swap component" flow — after swapping a component and clicking Save
+Changes, the swapped component reverts to the old one instead of persisting.
+
+1. Open DevTools Network tab, open Edit Assembly, swap one component for another, click Save
+   Changes. Find the PATCH /api/:slug/manufacturing/assemblies/:id request and inspect its body.
+2. Check whether `componentOverrides` is present in that body at all, and if so, whether it
+   contains the NEW (swapped-to) componentItemId or the OLD one.
+   - If `componentOverrides` is missing entirely: the "has the list changed?" comparison before
+     submit is wrong for Edit mode — fix it to compare against the list as currently rendered in
+     the modal (including the swap), not against the BOM's original lines or some other stale
+     baseline. When in doubt for an edit flow, simpler and safer is to always send the full
+     current `componentOverrides` list on Save, skipping the "only send if changed" optimization.
+   - If `componentOverrides` is present but still has the OLD componentItemId: the Swap action
+     isn't writing into the same state array the Save handler reads from. Find where Swap updates
+     state vs. where Save reads the component list, and make them the same source of truth.
+3. Once the PATCH body is confirmed correct (contains the new componentItemId), re-open the
+   assembly and confirm the swapped component is now shown and the backend didn't revert it —
+   this closes the loop without needing any backend change, since the backend already persists
+   and returns whatever componentOverrides it was sent.
+```
+
+### How to test
+1. Edit an on-hold assembly, swap a component, Save Changes, re-open the assembly — confirm the
+   new component is shown, not the old one.
+2. Confirm the "WILL DRAW FROM" / shortages preview for the swapped component matches what's
+   actually saved after reopening (no mismatch between the preview shown before Save and the
+   persisted result after).
+3. Swap a component, then also change quantityPerUnit on another row in the same Save — confirm
+   both changes persist together.
+4. Repeat for a BUILT (not on-hold) assembly if Swap is enabled there too — confirm the rebuild
+   actually consumes the newly-swapped component (check `GET /assemblies/:id`'s `componentsUsed`
+   after saving), not the original one.
+
+---
+
+## 77. Traceability — serial numbers on the Assembly list, "add serial later", documents, sold/delivered status
+
+**Status: mostly backend changes, some ALREADY existed and just needs frontend wiring — see the
+breakdown below.** This covers four related asks together since they're all "make the Assembly ↔
+Traceability pages show more of what the backend already tracks."
+
+### 1. Optional serial number at Create/Edit Assembly — ALREADY SUPPORTED, no backend change
+`POST /assemblies` and `PATCH /assemblies/:id` already accept an optional `serialNumbers` array
+(one entry per unit built, e.g. `["SN001", "SN002"]` for a quantityBuilt of 2) — any entry can be
+left blank/omitted, nothing is required. If the Create/Edit Assembly screen doesn't currently show
+a per-unit serial number input, add one (optional, clearly labeled "optional" — don't block
+submit if left blank).
+
+### 2. Add a serial number LATER, from the Traceability page — ALREADY SUPPORTED, no backend change
+```
+PATCH /api/:slug/manufacturing/units/:unitId
+{ "serialNumber": "SN12345" }
+```
+Works on any unit, any time, whether or not it had a serial already — sending `null`/`""` clears
+it instead. 400 with `{ error: 'Serial number "SN12345" is already in use' }` if that serial is
+already assigned to a different unit. If the Traceability page doesn't currently have an "add/edit
+serial number" control for a unit that has none, add one wired to this endpoint.
+
+### 3. Assembly list — show the serial number(s) under the assembly number — NEW backend field
+`GET /api/:slug/manufacturing/assemblies` (the list endpoint) now returns a `serialNumbers` field
+on every row: an array of whatever serial numbers are assigned to that assembly's units (empty for
+an on-hold assembly, since it has no units yet; also empty if units exist but none were given a
+serial). Example for `ASM-0066` (quantityBuilt 3, one unit serialized so far):
+```json
+{ "id": "...", "assemblyNumber": "ASM-0066", "quantityBuilt": 3, "serialNumbers": ["SN0091"], ... }
+```
+```
+On the Assembly list (the screenshot's rows — ASM-0066, ASM-0067, etc.), show the assigned serial
+number(s) below the assembly name/number, e.g.:
+
+  Ishida Atlas RH Model
+  ASM-0066 · SN0091
+  [Completed]
+
+Rules:
+- If serialNumbers is empty, show nothing extra (don't print "No serial" — keep it clean).
+- If there's exactly one serial, show it directly as above.
+- If quantityBuilt > 1 and MULTIPLE units are serialized, don't try to cram a list of serials
+  into the row — show a compact form like "3 serialized" (serialNumbers.length) and let the
+  existing expand/detail view (which already lists each unit) show the individual serials.
+```
+
+### 4. Traceability — assembly documents, and sold/delivered status — NEW backend fields
+Two traceability-relevant endpoints gained new fields:
+
+**`GET /api/:slug/manufacturing/units/:serial`** (look up a unit by its serial number — the
+traceability page's main lookup) now returns:
+```json
+{
+  "unit": {
+    "id": "...", "assemblyId": "...", "unitNumber": 1, "serialNumber": "SN0091",
+    "sold": true, "saleId": "sale_...", "saleNumber": "SALE-0042",
+    "delivered": true, "deliveryNumber": "DEL-0019", "deliveredDate": "2026-12-01T..."
+  },
+  "assembly": { ...same shape as GET /assemblies/:id's top-level fields... },
+  "components": [ ...unchanged... ],
+  "documents": [ { "id": "...", "fileUrl": "...", "fileName": "...", "fileType": "...", ... } ]
+}
+```
+- `sold`/`delivered` are independent booleans, not one combined status — a unit can be sold but
+  not yet delivered (`sold: true, delivered: false`), which is the common in-between state.
+  `saleNumber`/`deliveryNumber` are null until each respective thing exists.
+- `documents` is the PARENT ASSEMBLY's documents (the #75 "Add Document" feature) — a whole build
+  can have test reports/QC certs attached, shown here so a traceability lookup by serial doesn't
+  need a second request to `GET /assemblies/:id` just to show them.
+
+**`GET /api/:slug/manufacturing/assemblies/:id`** (the Assembly detail view) — each entry in its
+`units` array gained the same `sold`/`saleId`/`saleNumber`/`delivered`/`deliveryNumber`/
+`deliveredDate` fields (in addition to everything it already had).
+
+```
+On the Traceability page (lookup-by-serial view, and/or the Assembly detail's per-unit list):
+
+1. Show a status badge per unit using the new fields:
+   - sold: false              -> "In stock" (or no badge, whatever "not yet sold" looks like today)
+   - sold: true, delivered: false -> "Sold" (reference saleNumber, e.g. "Sold — SALE-0042")
+   - sold: true, delivered: true  -> "Delivered" (reference deliveryNumber/deliveredDate)
+2. Show the assembly's `documents` (name, type, a link that opens fileUrl) in the traceability
+   lookup result — same rendering already built for the Assembly detail view's Documents section
+   (#75), just also surfaced here since someone scanning a serial number may not separately open
+   the Assembly detail page.
+```
+
+### How to test
+1. Build an assembly without entering any serial numbers — confirm Create Assembly doesn't block
+   submit, and the assembly list row shows no serial.
+2. From Traceability (or wherever units are listed), add a serial number to one of its units via
+   the new/updated UI — confirm `PATCH /units/:unitId` is called and the assembly list row now
+   shows "assemblyNumber · serial" (or "N serialized" if more than one).
+3. Try setting a serial that's already used on a different unit — confirm a clear error, not a
+   silent failure.
+4. Create a sale for one of these units, then look it up by serial in Traceability — confirm it
+   shows "Sold — SALE-xxxx" and no delivery info yet.
+5. Mark that sale's delivery as delivered, look the unit up again — confirm it now shows
+   "Delivered — DEL-xxxx" with a date.
+6. Add a document to the assembly (#75's Add Document), then look up one of its units by serial —
+   confirm the document appears in the traceability result without navigating to the Assembly
+   detail page separately.
