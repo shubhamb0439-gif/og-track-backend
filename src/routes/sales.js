@@ -3,6 +3,7 @@ const router = express.Router();
 const { getActiveConnectionForCompany } = require('../zoho/zohoAuth');
 const zohoClient = require('../zoho/zohoClient');
 const { recomputeCustomerPoStatus } = require('../utils/poFulfilment');
+const { applyDeliveryStockEffect } = require('../utils/deliveryStock');
 
 /**
  * Best-effort push of a just-created sale out to Zoho Books as a real
@@ -143,16 +144,17 @@ router.patch('/deliveries/:id', async (req, res) => {
     if (b.delivered !== undefined) {
       updates.delivered = b.delivered ? 1 : 0;
       updates.delivered_date = b.delivered ? new Date() : null;
-      // Mirror onto the sale, move inv_items.stock in lockstep with the
-      // is_delivered transition, and recompute the linked customer PO's
-      // status (if any). ("Sold" figures are calculated from sale_items,
-      // so nothing to count here.) Guarded on an actual
-      // 0->1 (or 1->0) transition so re-saving other delivery fields on an
-      // already-delivered row never double-counts the stock movement or
-      // re-triggers the PO recompute. Everything (including the delivery's
-      // own `updates`) runs in ONE transaction — recomputeCustomerPoStatus
-      // reads this same delivery's `delivered` flag back out, so it must
-      // already reflect the new value, not the pre-update one.
+      // Mirror onto the sale, move the delivered units' stock lots in
+      // lockstep with the is_delivered transition (applyDeliveryStockEffect
+      // above), and recompute the linked customer PO's status (if any).
+      // ("Sold" figures are calculated from sale_items, so nothing to count
+      // here.) Guarded on an actual 0->1 (or 1->0) transition so re-saving
+      // other delivery fields on an already-delivered row never
+      // double-counts the stock movement or re-triggers the PO recompute.
+      // Everything (including the delivery's own `updates`) runs in ONE
+      // transaction — recomputeCustomerPoStatus reads this same delivery's
+      // `delivered` flag back out, so it must already reflect the new
+      // value, not the pre-update one.
       const delivery = await req.db('deliveries').where({ id: req.params.id }).first();
       if (delivery) {
         const sale = await req.db('sales').where({ id: delivery.sale_id }).first();
@@ -163,14 +165,7 @@ router.patch('/deliveries/:id', async (req, res) => {
             await req.db.transaction(async (trx) => {
               await trx('deliveries').where({ id: req.params.id }).update(updates);
               await trx('sales').where({ id: delivery.sale_id }).update({ is_delivered: nowDelivered ? 1 : 0 });
-              const saleItems = await trx('sale_items').where({ sale_id: delivery.sale_id });
-              for (const item of saleItems) {
-                if (nowDelivered) {
-                  await trx('inv_items').where({ id: item.item_id }).decrement('stock', Number(item.quantity));
-                } else {
-                  await trx('inv_items').where({ id: item.item_id }).increment('stock', Number(item.quantity));
-                }
-              }
+              await applyDeliveryStockEffect(trx, delivery.sale_id, nowDelivered);
               await recomputeCustomerPoStatus(trx, sale.customer_po_id);
             });
             handledInTransaction = true;
@@ -330,8 +325,18 @@ router.delete('/:id', async (req, res) => {
     if (!sale) return res.status(404).json({ error: 'Sale not found' });
 
     const saleItems = await req.db('sale_items').where({ sale_id: req.params.id });
+    const delivery = await req.db('deliveries').where({ sale_id: req.params.id }).first();
 
     await req.db.transaction(async (trx) => {
+      // If this sale's delivery was marked delivered, put its stock back
+      // FIRST (reads sale_items itself, so it must run before they're
+      // deleted below) — the exact gap the bug report's point 3 called out:
+      // deleting a delivered sale used to just drop the rows and leave the
+      // (already wrong) stock untouched either way.
+      if (delivery?.delivered) {
+        await applyDeliveryStockEffect(trx, req.params.id, false);
+      }
+
       // Unmark all units as sold before deleting — the exact reverse of
       // create (which only marks them sold; "Sold" figures are calculated
       // from sale_items, so deleting the rows below removes them from it).
