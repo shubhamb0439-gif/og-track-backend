@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { recomputeItemStock, consumeStockFIFO, createLot, distributeConsumptionAcrossUnits } = require('../utils/stockLots');
+const { recomputeItemStock, consumeStockFIFO, createLot, distributeConsumptionAcrossUnits, lastLotCosts } = require('../utils/stockLots');
 const { parsePendingDetails, mapAssembly, toDateOnly } = require('../utils/mfgAssemblyMap');
 const { verifyToken } = require('../utils/auth');
 const { recomputeCustomerPoStatus } = require('../utils/poFulfilment');
@@ -185,19 +185,42 @@ async function loadBomDetail(db, bomId) {
   const lines = await db('mfg_bom_lines').where({ bom_id: bomId });
   const componentIds = [...new Set(lines.map(l => l.component_item_id))];
   const components = componentIds.length ? await db('inv_items').whereIn('id', componentIds) : [];
-  const costById = Object.fromEntries(components.map(c => [c.id, Number(c.avg_cost || 0)]));
-  const manufacturingPrice = lines.reduce((sum, l) => sum + Number(l.quantity_per_unit) * (costById[l.component_item_id] || 0), 0);
+  // An out-of-stock component with no stored cost uses its last lot's cost
+  // (last price paid, freight/import included) instead of counting as 0.
+  const missing = components.filter((c) => c.avg_cost == null).map((c) => c.id);
+  const lastCost = missing.length ? await lastLotCosts(db, missing) : new Map();
+  const round2 = (n) => Math.round(n * 100) / 100;
+  // Per component: unit cost (INR) and where it came from — 'stock' (average
+  // of the stock on hand), 'last_lot' (out of stock: last price paid) or null
+  // (never had a cost; counts as 0).
+  const costInfoById = Object.fromEntries(components.map((c) => {
+    if (c.avg_cost != null) return [c.id, { unitCost: Number(c.avg_cost), source: Number(c.stock || 0) > 0 ? 'stock' : 'last_lot' }];
+    if (lastCost.has(c.id)) return [c.id, { unitCost: Number(lastCost.get(c.id)), source: 'last_lot' }];
+    return [c.id, { unitCost: null, source: null }];
+  }));
 
   // componentItemName/componentSerialTracked let the Build Assembly form
   // know, without a second round trip, which lines need a serial-number
   // input per physical piece (see POST /assemblies's componentSerials).
+  // unitCost / lineCost (= unitCost × quantityPerUnit) give the per-component
+  // split of manufacturingPrice, which is their sum so the split always adds up.
   const componentById = Object.fromEntries(components.map(c => [c.id, c]));
-  const enrichedLines = lines.map(l => ({
-    ...mapBomLine(l),
-    componentItemName: componentById[l.component_item_id]?.name || null,
-    componentSerialTracked: !!componentById[l.component_item_id]?.serial_tracked,
-  }));
-  return { ...mapBom(bom), manufacturingPrice, lines: enrichedLines };
+  const enrichedLines = lines.map(l => {
+    const info = costInfoById[l.component_item_id] || { unitCost: null, source: null };
+    const unitCost = info.unitCost != null ? round2(info.unitCost) : null;
+    return {
+      ...mapBomLine(l),
+      componentItemName: componentById[l.component_item_id]?.name || null,
+      componentItemCode: componentById[l.component_item_id]?.item_code || null,
+      componentSerialTracked: !!componentById[l.component_item_id]?.serial_tracked,
+      unitCost,
+      unitCostSource: info.source,
+      // From the rounded unitCost, so "unitCost × quantity = lineCost" reads exactly on screen.
+      lineCost: round2((unitCost || 0) * Number(l.quantity_per_unit)),
+    };
+  });
+  const manufacturingPrice = round2(enrichedLines.reduce((sum, l) => sum + l.lineCost, 0));
+  return { ...mapBom(bom), manufacturingPrice, costCurrency: 'INR', lines: enrichedLines };
 }
 
 router.post('/boms', async (req, res) => {

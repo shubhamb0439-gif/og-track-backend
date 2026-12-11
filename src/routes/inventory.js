@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { recomputeItemStock, consumeStockFIFO, createLot } = require('../utils/stockLots');
+const { recomputeItemStock, consumeStockFIFO, createLot, lastLotCosts } = require('../utils/stockLots');
 const { getHistoricalRate, getLatestRate, BASE_CURRENCY } = require('../utils/currencyConvert');
 const { mapAssembly, parsePendingDetails } = require('../utils/mfgAssemblyMap');
 const { findDuplicatePairs, findSimilarItems } = require('../utils/itemDuplicates');
@@ -110,11 +110,22 @@ async function loadItemUsage(req, itemIds = null) {
   }
   return usage;
 }
+// Out-of-stock items saved before the "last lot's cost" rule (see
+// recomputeItemStock) still have an empty avg_cost — fill it in from their
+// last lot so the price shows now, without a data fix-up. Returns new row
+// objects; rows that already have a cost are returned as they are.
+async function withLastLotCost(db, rows) {
+  const missing = rows.filter((r) => r && r.avg_cost == null).map((r) => r.id);
+  if (!missing.length) return rows;
+  const last = await lastLotCosts(db, missing);
+  return rows.map((r) => (r && r.avg_cost == null && last.has(r.id) ? { ...r, avg_cost: last.get(r.id) } : r));
+}
 // One item, mapped with its calculated sold/used figures.
 async function mapItemWithUsage(req, row) {
   if (!row) return row;
+  const [filled] = await withLastLotCost(req.db, [row]);
   const usage = await loadItemUsage(req, [row.id]);
-  return mapItem(row, usage.get(row.id) || EMPTY_USAGE);
+  return mapItem(filled, usage.get(row.id) || EMPTY_USAGE);
 }
 
 const mapItem = (r, u = EMPTY_USAGE) => r && ({
@@ -127,6 +138,9 @@ const mapItem = (r, u = EMPTY_USAGE) => r && ({
   stockMin: Number(r.stock_min || 0), stockMax: Number(r.stock_max || 0),
   stockReorder: Number(r.stock_reorder || 0),
   avgCost: r.avg_cost != null ? Number(r.avg_cost) : null,
+  // 'stock': weighted average of the stock on hand; 'last_lot': no stock
+  // left, so this is the last price paid (last lot's landed cost); null: no cost yet.
+  avgCostSource: r.avg_cost == null ? null : (Number(r.stock || 0) > 0 ? 'stock' : 'last_lot'),
   costMin: r.cost_min != null ? Number(r.cost_min) : null,
   costMax: r.cost_max != null ? Number(r.cost_max) : null,
   serialTracked: !!r.serial_tracked,
@@ -574,7 +588,7 @@ router.get('/items', async (req, res) => {
       // Only return items that are below min or at reorder level
       q = q.whereRaw('(stock_min > 0 AND stock < stock_min) OR (stock_reorder > 0 AND stock <= stock_reorder)');
     }
-    const rows = sortByCode(await q, 'item_code');
+    const rows = await withLastLotCost(req.db, sortByCode(await q, 'item_code'));
     const usage = await loadItemUsage(req); // grouped sums for every item at once
     res.json(rows.map((r) => mapItem(r, usage.get(r.id) || EMPTY_USAGE)));
   } catch (e) { res.status(500).json({ error: e.message }); }

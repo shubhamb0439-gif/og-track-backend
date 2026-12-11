@@ -7,9 +7,38 @@
  */
 
 /**
+ * The last price actually paid for each item: the unit cost of its most
+ * recent stock lot (latest received_date, then latest created), whatever its
+ * remaining quantity — a lot's unit_cost is the landed cost, so freight and
+ * import charges are included. Lots with a cost of 0 are skipped when the item
+ * has any priced lot. Returns Map(itemId -> unitCost); items that never had a
+ * lot are left out. Batched: one query per 1000 items.
+ */
+async function lastLotCosts(db, itemIds) {
+  const ids = [...new Set((itemIds || []).filter(Boolean))];
+  const best = new Map(); // itemId -> { cost, priced, key }
+  for (let i = 0; i < ids.length; i += 1000) {
+    const lots = await db('inv_stock_lots').whereIn('item_id', ids.slice(i, i + 1000))
+      .select('item_id', 'unit_cost', 'received_date', 'created_at');
+    for (const l of lots) {
+      const cost = Number(l.unit_cost || 0);
+      const iso = (v) => { const d = new Date(v || 0); return isNaN(d.getTime()) ? '' : d.toISOString(); };
+      const key = `${iso(l.received_date)}|${iso(l.created_at)}`;
+      const cur = best.get(l.item_id);
+      const priced = cost > 0;
+      // A priced lot always beats a 0-cost one; otherwise the newer lot wins.
+      if (!cur || (priced && !cur.priced) || (priced === cur.priced && key > cur.key)) best.set(l.item_id, { cost, priced, key });
+    }
+  }
+  return new Map([...best].map(([id, b]) => [id, b.cost]));
+}
+
+/**
  * Recomputes and writes item.stock (sum of remaining lot quantities) and
- * item.avg_cost (weighted average across REMAINING lots only — an informational
- * display number, distinct from any individual lot's own fixed cost).
+ * item.avg_cost (weighted average across REMAINING lots — an informational
+ * display number, distinct from any individual lot's own fixed cost). When no
+ * stock is left, avg_cost is the last lot's cost (see lastLotCosts) instead of
+ * empty, so the part keeps its price (e.g. in BOM costs) while out of stock.
  * Call this after any operation that adds/removes lots or changes their
  * quantity_remaining. Works with either a plain db connection or a knex
  * transaction (`trx`) — just pass whichever you're already inside.
@@ -18,7 +47,8 @@ async function recomputeItemStock(db, itemId) {
   const lots = await db('inv_stock_lots').where({ item_id: itemId }).andWhere('quantity_remaining', '>', 0);
   const stock = lots.reduce((sum, l) => sum + Number(l.quantity_remaining), 0);
   const totalValue = lots.reduce((sum, l) => sum + Number(l.quantity_remaining) * Number(l.unit_cost), 0);
-  const avgCost = stock > 0 ? totalValue / stock : null;
+  let avgCost = stock > 0 ? totalValue / stock : null;
+  if (avgCost === null) avgCost = (await lastLotCosts(db, [itemId])).get(itemId) ?? null;
   await db('inv_items').where({ id: itemId }).update({ stock, avg_cost: avgCost, updated_at: new Date() });
   return { stock, avgCost };
 }
@@ -137,4 +167,4 @@ async function createLot(db, { itemId, lotRef, vendorId, purchaseItemId, quantit
   return id;
 }
 
-module.exports = { recomputeItemStock, consumeStockFIFO, createLot, distributeConsumptionAcrossUnits };
+module.exports = { recomputeItemStock, consumeStockFIFO, createLot, distributeConsumptionAcrossUnits, lastLotCosts };
