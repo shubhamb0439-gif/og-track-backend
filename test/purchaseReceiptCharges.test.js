@@ -28,15 +28,17 @@ test('a second batch of the same line, on a different invoice with different cha
   assert.equal(landedUnitCostInPoCurrency(line, { qty: 10, freightCost: 20, importCharges: 0 }), 12);
 });
 
-test('receiptLotCost converts to INR and records the receipt\'s own freight/import when given', () => {
+test('receiptLotCost converts freight/import to INR (same as unitCost), keeping the PO-currency originals separately', () => {
   const purchase = { currency: 'USD' };
   const line = { unit_cost: 10, quantity_ordered: 20, freight_cost: 0, import_charges: 0 };
   const result = receiptLotCost(purchase, line, 85, true, { qty: 10, freightCost: 50, importCharges: 50 });
   assert.equal(result.unitCost, 20 * 85); // original (20) × rate (85)
   assert.equal(result.originalUnitCost, 20);
   assert.equal(result.exchangeRate, 85);
-  assert.equal(result.freightCost, 50);
-  assert.equal(result.importCharges, 50);
+  assert.equal(result.freightCost, 50 * 85); // entered in USD, stored in INR
+  assert.equal(result.importCharges, 50 * 85);
+  assert.equal(result.originalFreightCost, 50); // the USD amount actually entered
+  assert.equal(result.originalImportCharges, 50);
 });
 
 test('receiptLotCost omits freightCost/importCharges entirely when no receipt charges were given (old behavior)', () => {
@@ -45,6 +47,8 @@ test('receiptLotCost omits freightCost/importCharges entirely when no receipt ch
   const result = receiptLotCost(purchase, line, 1, false, null);
   assert.equal('freightCost' in result, false);
   assert.equal('importCharges' in result, false);
+  assert.equal('originalFreightCost' in result, false);
+  assert.equal('originalImportCharges' in result, false);
 });
 
 test('parseChargeAmount accepts 0, rejects negatives, and treats empty/undefined as "not given"', () => {

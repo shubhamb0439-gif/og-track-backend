@@ -147,7 +147,7 @@ function distributeConsumptionAcrossUnits(consumed, quantityPerUnit, unitCount) 
  * manual positive correction) and returns the created row's id.
  */
 async function createLot(db, { itemId, lotRef, vendorId, purchaseItemId, quantity, unitCost, receivedDate, source, notes, invoiceNumber,
-  exchangeRate, originalCurrency, originalUnitCost, freightCost, importCharges }) {
+  exchangeRate, originalCurrency, originalUnitCost, freightCost, importCharges, originalFreightCost, originalImportCharges }) {
   const id = 'lot' + Date.now() + Math.random().toString(36).slice(2, 6);
   await db('inv_stock_lots').insert({
     id,
@@ -170,8 +170,14 @@ async function createLot(db, { itemId, lotRef, vendorId, purchaseItemId, quantit
     ...(exchangeRate != null ? { exchange_rate: exchangeRate, original_currency: originalCurrency || null, original_unit_cost: originalUnitCost } : {}),
     // Purchase receipts only, and only once this receipt entered its own
     // freight/import instead of using the PO line's amortized share — see
-    // sql/patch_inv_stock_lots_receipt_charges.sql.
-    ...(freightCost != null || importCharges != null ? { freight_cost: freightCost || 0, import_charges: importCharges || 0 } : {}),
+    // sql/patch_inv_stock_lots_receipt_charges.sql. freight_cost/import_charges
+    // are always in BASE_CURRENCY (INR), same as unit_cost; original_freight_cost/
+    // original_import_charges keep the PO-currency amount actually entered, so a
+    // later exchange-rate correction can re-convert them, same as original_unit_cost.
+    ...(freightCost != null || importCharges != null ? {
+      freight_cost: freightCost || 0, import_charges: importCharges || 0,
+      original_freight_cost: originalFreightCost || 0, original_import_charges: originalImportCharges || 0,
+    } : {}),
   });
   return id;
 }

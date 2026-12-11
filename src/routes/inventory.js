@@ -436,13 +436,19 @@ async function computePurchaseValueTotals(db) {
     for (let i = 0; i < lineIds.length; i += 1000) {
       const lots = await db('inv_stock_lots').whereIn('purchase_item_id', lineIds.slice(i, i + 1000))
         .andWhere({ source: 'purchase' })
-        .select('purchase_item_id', 'quantity_received', 'exchange_rate', ...(hasChargeCols ? ['freight_cost', 'import_charges'] : []));
+        .select('purchase_item_id', 'quantity_received', 'exchange_rate',
+          ...(hasChargeCols ? ['freight_cost', 'import_charges', 'original_freight_cost', 'original_import_charges'] : []));
       for (const l of lots) {
         if (!lotRatesByLine.has(l.purchase_item_id)) lotRatesByLine.set(l.purchase_item_id, []);
         lotRatesByLine.get(l.purchase_item_id).push({
           qty: Number(l.quantity_received || 0), rate: l.exchange_rate != null ? Number(l.exchange_rate) : null,
-          freightCost: l.freight_cost != null ? Number(l.freight_cost) : null,
-          importCharges: l.import_charges != null ? Number(l.import_charges) : null,
+          // PO-currency amount (this function converts everything itself,
+          // below, via deliveredRate) — original_freight_cost/_import_charges
+          // when recorded, else (a lot received before those columns existed)
+          // freight_cost/import_charges itself, back when those columns still
+          // held the PO-currency amount directly.
+          freightCost: l.original_freight_cost != null ? Number(l.original_freight_cost) : (l.freight_cost != null ? Number(l.freight_cost) : null),
+          importCharges: l.original_import_charges != null ? Number(l.original_import_charges) : (l.import_charges != null ? Number(l.import_charges) : null),
         });
       }
     }
@@ -2099,11 +2105,16 @@ const mapReceipt = (l) => ({
   originalCurrency: l.original_currency || null,
   originalUnitCost: l.original_unit_cost != null ? Number(l.original_unit_cost) : null,
   // This receipt's own freight/import (sql/patch_inv_stock_lots_receipt_charges.sql),
-  // in the PO's currency — null when this lot still uses the PO line's
-  // amortized share instead (received before this feature, or nobody
-  // entered them for this receipt).
+  // in BASE_CURRENCY (INR), same convention as unitCost — null when this lot
+  // still uses the PO line's amortized share instead (received before this
+  // feature, or nobody entered them for this receipt). originalFreightCost/
+  // originalImportCharges are the same amounts in the PO's own currency,
+  // before conversion — null for the same reason, or for a lot received
+  // before original_freight_cost/original_import_charges were recorded.
   freightCost: l.freight_cost != null ? Number(l.freight_cost) : null,
   importCharges: l.import_charges != null ? Number(l.import_charges) : null,
+  originalFreightCost: l.original_freight_cost != null ? Number(l.original_freight_cost) : null,
+  originalImportCharges: l.original_import_charges != null ? Number(l.original_import_charges) : null,
 });
 
 // GET /purchases/:id/receipts — receipt history for a purchase: one row per
@@ -2239,6 +2250,13 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
       rateLots = rateLots.map((l) => ({
         lot: l,
         original: l.original_unit_cost != null ? Number(l.original_unit_cost) : landedUnitCostInPoCurrency(lineById.get(l.purchase_item_id)),
+        // PO-currency freight/import for this lot, if it has its own (not the
+        // PO line's amortized share) — original_freight_cost/_import_charges
+        // when recorded, else (a lot received before those columns existed)
+        // freight_cost/import_charges itself, back when those columns still
+        // held the PO-currency amount directly.
+        originalFreightCost: l.original_freight_cost != null ? Number(l.original_freight_cost) : (l.freight_cost != null ? Number(l.freight_cost) : null),
+        originalImportCharges: l.original_import_charges != null ? Number(l.original_import_charges) : (l.import_charges != null ? Number(l.import_charges) : null),
       }));
       let autoRate = null; let autoError = null;
       try { autoRate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date)); } catch (e) { autoError = e; }
@@ -2255,9 +2273,14 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
     // together consistently; otherwise the lot's own rate (or the automatic
     // one, for a lot received before rates were recorded) is used.
     let chargeUpdate = null;
-    const oldFreight = lot.freight_cost != null ? Number(lot.freight_cost) : null;
-    const oldImportCharges = lot.import_charges != null ? Number(lot.import_charges) : null;
+    // PO-currency baseline for this lot, same fallback as rateLots above.
+    const oldFreight = lot.original_freight_cost != null ? Number(lot.original_freight_cost) : (lot.freight_cost != null ? Number(lot.freight_cost) : null);
+    const oldImportCharges = lot.original_import_charges != null ? Number(lot.original_import_charges) : (lot.import_charges != null ? Number(lot.import_charges) : null);
     if (newFreight !== null || newImportCharges !== null) {
+      // newFreight/newImportCharges arrive in the PO's own currency (what the
+      // invoice says); effectiveFreight/effectiveImportCharges stay in that
+      // currency until converted below — freight_cost/import_charges on the
+      // lot are always stored in BASE_CURRENCY (INR), same as unit_cost.
       const effectiveFreight = newFreight !== null ? newFreight : (oldFreight || 0);
       const effectiveImportCharges = newImportCharges !== null ? newImportCharges : (oldImportCharges || 0);
       const qty = Number(lot.quantity_received);
@@ -2276,7 +2299,11 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
         }
       }
       const original = Number(line.unit_cost || 0) + (qty > 0 ? (effectiveFreight + effectiveImportCharges) / qty : 0);
-      chargeUpdate = { freightCost: effectiveFreight, importCharges: effectiveImportCharges, original, rate };
+      chargeUpdate = {
+        freightCost: round2(effectiveFreight * rate), importCharges: round2(effectiveImportCharges * rate),
+        originalFreightCost: effectiveFreight, originalImportCharges: effectiveImportCharges,
+        original, rate,
+      };
     }
     // When this same lot is also getting a charge update, that write already
     // folds in the (possibly new) rate — skip it here so the two writes don't
@@ -2286,12 +2313,23 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
     await req.db.transaction(async (trx) => {
       if (newRate !== null) {
         // unit_cost = cost in the PO currency × new rate; quantities untouched.
-        for (const { lot: l, original } of rateLotsToWrite) {
+        // A lot with its own freight/import (originalFreightCost/
+        // originalImportCharges) gets those re-converted at the new rate too,
+        // so freight_cost/import_charges (BASE_CURRENCY) never go stale after
+        // a rate correction — original_freight_cost/_import_charges (the
+        // PO-currency amount actually entered) don't change.
+        for (const { lot: l, original, originalFreightCost, originalImportCharges } of rateLotsToWrite) {
           await trx('inv_stock_lots').where({ id: l.id }).update({
             unit_cost: original * newRate,
             exchange_rate: newRate,
             original_currency: (purchase.currency || BASE_CURRENCY).toUpperCase().slice(0, 3),
             original_unit_cost: round4(original),
+            ...(originalFreightCost != null || originalImportCharges != null ? {
+              freight_cost: round2((originalFreightCost || 0) * newRate),
+              import_charges: round2((originalImportCharges || 0) * newRate),
+              original_freight_cost: originalFreightCost || 0,
+              original_import_charges: originalImportCharges || 0,
+            } : {}),
           });
           rateItemIds.add(l.item_id);
         }
@@ -2301,6 +2339,8 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
         await trx('inv_stock_lots').where({ id: lot.id }).update({
           freight_cost: chargeUpdate.freightCost,
           import_charges: chargeUpdate.importCharges,
+          original_freight_cost: chargeUpdate.originalFreightCost,
+          original_import_charges: chargeUpdate.originalImportCharges,
           unit_cost: chargeUpdate.original * chargeUpdate.rate,
           original_unit_cost: round4(chargeUpdate.original),
           ...(newRate !== null ? {
@@ -3250,6 +3290,7 @@ async function hasLotRateColumns(req) {
 }
 const isBaseCurrencyPurchase = (p) => !p.currency || String(p.currency).toUpperCase() === BASE_CURRENCY;
 const round4 = (n) => Math.round(n * 10000) / 10000;
+const round2 = (n) => Math.round(n * 100) / 100;
 
 // { rate: null } when not given, { rate } or { error }.
 function parseExchangeRate(value) {
@@ -3317,6 +3358,10 @@ function landedUnitCostInPoCurrency(line, receiptCharges) {
 // columns exist — the rate/currency/pre-conversion cost, and (when this
 // receipt entered its own freight/import) that charge total on the lot
 // itself, so it can be corrected later without guessing what was entered.
+// freightCost/importCharges are stored in BASE_CURRENCY (INR), same as
+// unitCost — originalFreightCost/originalImportCharges keep the PO-currency
+// amount actually entered, so a later exchange-rate correction can
+// re-convert them (see the PATCH /receipts/:lotId freight/import handling).
 function receiptLotCost(purchase, line, rate, withRateColumns, receiptCharges) {
   const original = landedUnitCostInPoCurrency(line, receiptCharges);
   return {
@@ -3327,8 +3372,10 @@ function receiptLotCost(purchase, line, rate, withRateColumns, receiptCharges) {
       originalUnitCost: round4(original),
     } : {}),
     ...(receiptCharges ? {
-      freightCost: Number(receiptCharges.freightCost || 0),
-      importCharges: Number(receiptCharges.importCharges || 0),
+      freightCost: round2(Number(receiptCharges.freightCost || 0) * rate),
+      importCharges: round2(Number(receiptCharges.importCharges || 0) * rate),
+      originalFreightCost: Number(receiptCharges.freightCost || 0),
+      originalImportCharges: Number(receiptCharges.importCharges || 0),
     } : {}),
   };
 }
