@@ -2044,22 +2044,43 @@ router.get('/purchases/:id/receipts', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// PATCH /purchases/:id/receipts/:lotId — correct the received date of one
-// existing purchase receipt (stock lot). Body: { receivedDate: 'YYYY-MM-DD' }.
-// Only the date changes — quantities, costs and stock levels are untouched.
-// If the purchase is fully received, its received_date is set to the latest
-// receipt date. The date string goes straight to the DATE columns (no JS
-// Date / timezone conversion). Inventory has no audit table, so the change
-// (old date, new date, user) is written to the server log.
+// PATCH /purchases/:id/receipts/:lotId — correct one existing purchase
+// receipt (stock lot). Body (at least one of):
+//   { receivedDate: 'YYYY-MM-DD', invoiceNumber: '...', applyToSameInvoice: true }
+// - receivedDate: if the purchase is fully received, its received_date is set
+//   to the latest receipt date. The date string goes straight to the DATE
+//   columns (no JS Date / timezone conversion).
+// - invoiceNumber: trimmed, required, max 100. With applyToSameInvoice, every
+//   receipt of this purchase that had the same old invoice number (the whole
+//   delivery; compared trimmed, ignoring case) gets the new one. The
+//   purchase's own invoice_number is updated too when it was that old number.
+// Only the date / invoice number change — quantities, costs and stock levels
+// are untouched. Inventory has no audit table, so each change (old, new,
+// user) is written to the server log.
 router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
   try {
     const purchase = await req.db('inv_purchases').where({ id: req.params.id }).first();
     if (!purchase) return res.status(404).json({ error: 'Purchase not found' });
+    const b = req.body || {};
+    const dateGiven = b.receivedDate !== undefined;
+    const invoiceGiven = b.invoiceNumber !== undefined;
+    if (!dateGiven && !invoiceGiven) {
+      return res.status(400).json({ error: 'Send receivedDate and/or invoiceNumber to change.', code: 'NOTHING_TO_UPDATE' });
+    }
 
-    const parsedDate = parseReceivedDate(req.body.receivedDate, purchase);
-    if (parsedDate.error) return res.status(400).json({ error: parsedDate.error, code: 'INVALID_RECEIVED_DATE' });
-    if (!parsedDate.date) return res.status(400).json({ error: 'receivedDate is required (YYYY-MM-DD).', code: 'INVALID_RECEIVED_DATE' });
-    const newDate = parsedDate.date;
+    let newDate = null;
+    if (dateGiven) {
+      const parsedDate = parseReceivedDate(b.receivedDate, purchase);
+      if (parsedDate.error) return res.status(400).json({ error: parsedDate.error, code: 'INVALID_RECEIVED_DATE' });
+      if (!parsedDate.date) return res.status(400).json({ error: 'receivedDate is required (YYYY-MM-DD).', code: 'INVALID_RECEIVED_DATE' });
+      newDate = parsedDate.date;
+    }
+    let newInvoice = null;
+    if (invoiceGiven) {
+      newInvoice = typeof b.invoiceNumber === 'string' || typeof b.invoiceNumber === 'number' ? String(b.invoiceNumber).trim() : '';
+      if (!newInvoice) return res.status(400).json({ error: 'Invoice number cannot be empty.', code: 'INVALID_INVOICE_NUMBER' });
+      if (newInvoice.length > 100) return res.status(400).json({ error: 'Invoice number must be 100 characters or fewer.', code: 'INVALID_INVOICE_NUMBER' });
+    }
 
     // The lot must be a purchase receipt on one of THIS purchase's lines.
     const lot = await req.db('inv_stock_lots').where({ id: req.params.lotId }).first();
@@ -2069,7 +2090,28 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
     if (!line) return res.status(404).json({ error: 'Receipt not found on this purchase' });
 
     const oldDate = toDateOnlyString(lot.received_date);
+    const oldInvoice = lot.invoice_number ? String(lot.invoice_number).trim() : null;
+    const sameInvoice = (v) => !!oldInvoice && String(v || '').trim().toLowerCase() === oldInvoice.toLowerCase();
+    let invoiceLotIds = [];
+    let purchaseInvoiceUpdated = false;
     await req.db.transaction(async (trx) => {
+      if (newInvoice !== null) {
+        // This receipt, or — with applyToSameInvoice — every receipt of this
+        // purchase that carried the same old invoice number.
+        invoiceLotIds = [lot.id];
+        if (b.applyToSameInvoice === true && oldInvoice) {
+          const lineIds = (await trx('inv_purchase_items').where({ purchase_id: purchase.id })).map((l) => l.id);
+          const lots = await trx('inv_stock_lots').whereIn('purchase_item_id', lineIds).andWhere({ source: 'purchase' }).select('id', 'invoice_number');
+          invoiceLotIds = [...new Set([lot.id, ...lots.filter((l) => sameInvoice(l.invoice_number)).map((l) => l.id)])];
+        }
+        await trx('inv_stock_lots').whereIn('id', invoiceLotIds).update({ invoice_number: newInvoice });
+        if (sameInvoice(purchase.invoice_number) && purchase.invoice_number !== newInvoice) {
+          await trx('inv_purchases').where({ id: purchase.id }).update({ invoice_number: newInvoice, updated_at: new Date() });
+          purchaseInvoiceUpdated = true;
+        }
+      }
+
+      if (newDate === null) return;
       await trx('inv_stock_lots').where({ id: lot.id }).update({ received_date: newDate });
 
       if (purchase.status === 'received') {
@@ -2083,8 +2125,15 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
       }
     });
 
-    console.info(`[inventory] receipt date changed: purchase=${purchase.id} (${purchase.po_number || '-'}) lot=${lot.id} `
-      + `${oldDate} -> ${newDate} by user=${req.user?.userId || 'unknown'} company=${req.company?.slug}`);
+    const who = `by user=${req.user?.userId || 'unknown'} company=${req.company?.slug}`;
+    if (newDate !== null) {
+      console.info(`[inventory] receipt date changed: purchase=${purchase.id} (${purchase.po_number || '-'}) lot=${lot.id} ${oldDate} -> ${newDate} ${who}`);
+    }
+    if (newInvoice !== null) {
+      console.info(`[inventory] receipt invoice number changed: purchase=${purchase.id} (${purchase.po_number || '-'}) `
+        + `lots=${invoiceLotIds.join(',')} ${JSON.stringify(oldInvoice)} -> ${JSON.stringify(newInvoice)}`
+        + `${purchaseInvoiceUpdated ? ' (purchase invoice number updated too)' : ''} ${who}`);
+    }
 
     const saved = await req.db('inv_purchases').where({ id: purchase.id }).first();
     const savedLot = await req.db('inv_stock_lots').where({ id: lot.id }).first();
@@ -2096,7 +2145,11 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
         quantityReceived: Number(savedLot.quantity_received),
         invoiceNumber: savedLot.invoice_number || null,
         receivedDate: savedLot.received_date, previousReceivedDate: oldDate, createdAt: savedLot.created_at,
+        previousInvoiceNumber: oldInvoice,
       },
+      // Lots whose invoice number was set by this request ([] when only the date changed).
+      updatedLotIds: invoiceLotIds,
+      purchaseInvoiceUpdated,
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
