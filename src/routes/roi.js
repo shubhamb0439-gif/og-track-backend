@@ -17,8 +17,9 @@
 // sessions table — changing the password or ROI_TOKEN_SECRET signs every
 // laptop out.
 //
-// Mail goes through Microsoft Graph with its OWN app registration (ROI_GRAPH_*),
-// sending as roi@cajo.in — deliberately separate from AIDA's Graph settings.
+// Mail goes through Microsoft Graph. By default it reuses AIDA's app
+// registration and sends as AIDA's mailbox (aida@sanj.co); ROI_GRAPH_* and
+// ROI_MAIL_SENDER override that if Cajo gets its own sender later.
 //
 // Every save / print / email is a row in dbo.CajoRoiCalculations in the
 // tenant database (ogtrack-sql-schema/tenant/patch_28_cajo_roi_calculations.sql).
@@ -26,6 +27,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const rateLimit = require('express-rate-limit');
+const config = require('../config');
 
 const router = express.Router();
 const env = process.env;
@@ -37,10 +39,16 @@ const cfg = {
   password: () => env.ROI_APP_PASSWORD || '',
   tokenSecret: () => env.ROI_TOKEN_SECRET || '',
   tokenDays: () => +(env.ROI_TOKEN_DAYS || 30),
-  graphTenant: () => env.ROI_GRAPH_TENANT_ID || '',
-  graphClient: () => env.ROI_GRAPH_CLIENT_ID || '',
-  graphSecret: () => env.ROI_GRAPH_CLIENT_SECRET || '',
-  sender: () => env.ROI_MAIL_SENDER || 'roi@cajo.in',
+  // Mail credentials: ROI_GRAPH_* if set (e.g. a Cajo-owned app registration
+  // later), otherwise AIDA's existing Microsoft Graph app (MS_GRAPH_*), which
+  // already sends as AIDA's mailbox (aida@sanj.co) — so the calculator's mail
+  // works with no extra Microsoft 365 setup. AIDA's inbox monitor only reads
+  // the INBOX; these sends land in Sent Items, and replies go to Janne
+  // (ROI_MAIL_REPLY_TO / ROI_MAIL_BCC), not to AIDA.
+  graphTenant: () => env.ROI_GRAPH_TENANT_ID || config.microsoftGraph.tenantId || '',
+  graphClient: () => env.ROI_GRAPH_CLIENT_ID || config.microsoftGraph.clientId || '',
+  graphSecret: () => env.ROI_GRAPH_CLIENT_SECRET || config.microsoftGraph.clientSecret || '',
+  sender: () => env.ROI_MAIL_SENDER || config.microsoftGraph.mailbox || 'aida@sanj.co',
   senderName: () => env.ROI_MAIL_SENDER_NAME || 'Cajo ROI',
   bcc: () => env.ROI_MAIL_BCC || 'janne.makela@cajotechnologies.com',
   // Unset -> replies go to the BCC address (Janne). Set to "" to keep replies in roi@cajo.in.

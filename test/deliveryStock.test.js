@@ -43,6 +43,7 @@ function makeFakeDb(seed) {
       andWhere(a, b, c) { return builder.where(a, b, c); },
       whereIn(col, vals) { filtered = filtered.filter((r) => vals.includes(r[col])); return builder; },
       orderBy() { return builder; },
+      select() { return builder; },
       first() { return Promise.resolve(filtered[0]); },
       async update(patch) {
         for (const r of filtered) Object.assign(r, patch);
