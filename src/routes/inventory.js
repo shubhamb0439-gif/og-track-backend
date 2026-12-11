@@ -423,6 +423,21 @@ async function computePurchaseValueTotals(db) {
     linesByPurchase.get(line.purchase_id).push(line);
   }
 
+  // Rates actually used for each receipt (sql/patch_inv_stock_lots_exchange_rate.sql),
+  // per purchase line: [{ qty, rate|null }]. Lots without one use the automatic rate.
+  const lotRatesByLine = new Map();
+  if (lines.length && await db.schema.hasColumn('inv_stock_lots', 'exchange_rate')) {
+    const lineIds = lines.map((l) => l.id);
+    for (let i = 0; i < lineIds.length; i += 1000) {
+      const lots = await db('inv_stock_lots').whereIn('purchase_item_id', lineIds.slice(i, i + 1000))
+        .andWhere({ source: 'purchase' }).select('purchase_item_id', 'quantity_received', 'exchange_rate');
+      for (const l of lots) {
+        if (!lotRatesByLine.has(l.purchase_item_id)) lotRatesByLine.set(l.purchase_item_id, []);
+        lotRatesByLine.get(l.purchase_item_id).push({ qty: Number(l.quantity_received || 0), rate: l.exchange_rate != null ? Number(l.exchange_rate) : null });
+      }
+    }
+  }
+
   const num = (v) => { const x = Number(v); return Number.isFinite(x) ? x : 0; };
   const round2 = (v) => Math.round(v * 100) / 100;
   const deliveredTotals = new Map();
@@ -432,20 +447,38 @@ async function computePurchaseValueTotals(db) {
   for (const purchase of purchases) {
     const poLines = linesByPurchase.get(purchase.id) || [];
     if (!poLines.length) continue;
-    let rate;
-    try { rate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date)); }
-    catch { continue; } // couldn't price this PO — skip it rather than guess, don't fail the whole list
+    let autoRate = null;
+    try { autoRate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date)); } catch { /* may not be needed */ }
+    // Ordered value: automatic order-date rate; if unavailable, the average
+    // rate stored on this PO's receipts; else the PO can't be priced.
+    const storedRates = poLines.flatMap((l) => (lotRatesByLine.get(l.id) || []).filter((x) => x.rate != null && x.qty > 0));
+    const storedQty = storedRates.reduce((s, x) => s + x.qty, 0);
+    const orderedRate = autoRate ?? (storedQty > 0 ? storedRates.reduce((s, x) => s + x.qty * x.rate, 0) / storedQty : null);
+    if (orderedRate == null) continue; // couldn't price this PO — skip it rather than guess, don't fail the whole list
     let delivered = 0;
     let ordered = 0;
+    let priceable = true;
     for (const line of poLines) {
       const qtyOrdered = num(line.quantity_ordered);
       const qtyReceived = Math.max(0, num(line.quantity_received));
       const cost = num(line.unit_cost);
       const charges = num(line.freight_cost) + num(line.import_charges);
       const share = qtyOrdered > 0 ? Math.min(qtyReceived / qtyOrdered, 1) : 0;
-      delivered += round2(qtyReceived * cost + charges * share) * rate;
-      ordered += (cost * qtyOrdered + charges) * rate;
+      // Delivered value: the rates actually used on this line's receipts,
+      // weighted by quantity received (automatic rate for older receipts).
+      const lineLots = (lotRatesByLine.get(line.id) || []).filter((x) => x.qty > 0);
+      let deliveredRate = autoRate;
+      if (lineLots.length) {
+        if (lineLots.some((x) => x.rate == null) && autoRate == null) { priceable = false; break; }
+        const q = lineLots.reduce((s, x) => s + x.qty, 0);
+        deliveredRate = lineLots.reduce((s, x) => s + x.qty * (x.rate ?? autoRate), 0) / q;
+      } else if (deliveredRate == null) {
+        deliveredRate = orderedRate; // nothing received on this line, so its delivered value is 0 anyway
+      }
+      delivered += round2(qtyReceived * cost + charges * share) * deliveredRate;
+      ordered += (cost * qtyOrdered + charges) * orderedRate;
     }
+    if (!priceable) continue;
     deliveredTotals.set(purchase.vendor_id, (deliveredTotals.get(purchase.vendor_id) || 0) + delivered);
     orderedTotals.set(purchase.vendor_id, (orderedTotals.get(purchase.vendor_id) || 0) + ordered);
     grandDelivered += delivered;
@@ -2036,6 +2069,20 @@ router.get('/purchases/:id', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// One purchase receipt (stock lot) for the Edit Purchase modal. unitCost is
+// the INR landed unit cost; exchangeRate / originalCurrency /
+// originalUnitCost are null for lots received before they were recorded.
+const mapReceipt = (l) => ({
+  lotId: l.id, lotRef: l.lot_ref, purchaseItemId: l.purchase_item_id, itemId: l.item_id,
+  quantityReceived: Number(l.quantity_received),
+  invoiceNumber: l.invoice_number || null,
+  receivedDate: l.received_date, createdAt: l.created_at,
+  unitCost: l.unit_cost != null ? Number(l.unit_cost) : null,
+  exchangeRate: l.exchange_rate != null ? Number(l.exchange_rate) : null,
+  originalCurrency: l.original_currency || null,
+  originalUnitCost: l.original_unit_cost != null ? Number(l.original_unit_cost) : null,
+});
+
 // GET /purchases/:id/receipts — receipt history for a purchase: one row per
 // stock lot created by /receive or /receive-lines (i.e. per line per
 // delivery), each with the invoice number captured for that delivery.
@@ -2049,12 +2096,7 @@ router.get('/purchases/:id/receipts', async (req, res) => {
       ? await req.db('inv_stock_lots').whereIn('purchase_item_id', lineIds)
           .orderBy('received_date', 'asc').orderBy('created_at', 'asc')
       : [];
-    res.json(lots.map(l => ({
-      lotId: l.id, lotRef: l.lot_ref, purchaseItemId: l.purchase_item_id, itemId: l.item_id,
-      quantityReceived: Number(l.quantity_received),
-      invoiceNumber: l.invoice_number || null,
-      receivedDate: l.received_date, createdAt: l.created_at,
-    })));
+    res.json(lots.map(mapReceipt));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2068,9 +2110,16 @@ router.get('/purchases/:id/receipts', async (req, res) => {
 //   receipt of this purchase that had the same old invoice number (the whole
 //   delivery; compared trimmed, ignoring case) gets the new one. The
 //   purchase's own invoice_number is updated too when it was that old number.
-// Only the date / invoice number change — quantities, costs and stock levels
-// are untouched. Inventory has no audit table, so each change (old, new,
-// user) is written to the server log.
+// - exchangeRate (foreign-currency purchases only): unit_cost becomes
+//   original_unit_cost × new rate on this receipt — or, with
+//   applyToSameInvoice, on every receipt of this purchase with the same (old)
+//   invoice number — and the items' stock/average cost is recomputed. Lots
+//   received before the rate was recorded get their original cost from the
+//   purchase line (unit cost + freight/import share, in the PO currency).
+//   A rate > 20% away from the automatic one gives a warning, never an error.
+// Quantities, dates (unless receivedDate is sent) and stock levels never
+// change. Inventory has no audit table, so each change (old, new, user) is
+// written to the server log.
 router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
   try {
     const purchase = await req.db('inv_purchases').where({ id: req.params.id }).first();
@@ -2078,8 +2127,20 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
     const b = req.body || {};
     const dateGiven = b.receivedDate !== undefined;
     const invoiceGiven = b.invoiceNumber !== undefined;
-    if (!dateGiven && !invoiceGiven) {
-      return res.status(400).json({ error: 'Send receivedDate and/or invoiceNumber to change.', code: 'NOTHING_TO_UPDATE' });
+    const rateGiven = b.exchangeRate !== undefined;
+    if (!dateGiven && !invoiceGiven && !rateGiven) {
+      return res.status(400).json({ error: 'Send receivedDate, invoiceNumber and/or exchangeRate to change.', code: 'NOTHING_TO_UPDATE' });
+    }
+    let newRate = null;
+    if (rateGiven) {
+      if (isBaseCurrencyPurchase(purchase)) {
+        return res.status(400).json({ error: `This purchase is in ${BASE_CURRENCY}, so its exchange rate is always 1.`, code: 'INVALID_EXCHANGE_RATE' });
+      }
+      const parsedRate = parseExchangeRate(b.exchangeRate);
+      if (parsedRate.error) return res.status(400).json({ error: parsedRate.error, code: 'INVALID_EXCHANGE_RATE' });
+      if (parsedRate.rate === null) return res.status(400).json({ error: 'Exchange rate cannot be empty.', code: 'INVALID_EXCHANGE_RATE' });
+      if (!(await hasLotRateColumns(req))) return res.status(503).json({ error: RATE_COLUMNS_MISSING });
+      newRate = parsedRate.rate;
     }
 
     let newDate = null;
@@ -2108,7 +2169,46 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
     const sameInvoice = (v) => !!oldInvoice && String(v || '').trim().toLowerCase() === oldInvoice.toLowerCase();
     let invoiceLotIds = [];
     let purchaseInvoiceUpdated = false;
+
+    // Exchange rate: which receipts (worked out from the OLD invoice number,
+    // before any invoice change below), and the automatic rate to compare with.
+    let rateLots = [];
+    let rateWarningList = [];
+    const rateItemIds = new Set();
+    const oldRate = lot.exchange_rate != null ? Number(lot.exchange_rate) : null;
+    if (newRate !== null) {
+      const purchaseLines = await req.db('inv_purchase_items').where({ purchase_id: purchase.id });
+      const lineById = new Map(purchaseLines.map((l) => [l.id, l]));
+      if (b.applyToSameInvoice === true && oldInvoice) {
+        const lots = await req.db('inv_stock_lots').whereIn('purchase_item_id', purchaseLines.map((l) => l.id)).andWhere({ source: 'purchase' });
+        rateLots = lots.filter((l) => l.id === lot.id || sameInvoice(l.invoice_number));
+      } else {
+        rateLots = [lot];
+      }
+      rateLots = rateLots.map((l) => ({
+        lot: l,
+        original: l.original_unit_cost != null ? Number(l.original_unit_cost) : landedUnitCostInPoCurrency(lineById.get(l.purchase_item_id)),
+      }));
+      let autoRate = null; let autoError = null;
+      try { autoRate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date)); } catch (e) { autoError = e; }
+      rateWarningList = rateWarnings(purchase, newRate, autoRate, autoError);
+    }
+
     await req.db.transaction(async (trx) => {
+      if (newRate !== null) {
+        // unit_cost = cost in the PO currency × new rate; quantities untouched.
+        for (const { lot: l, original } of rateLots) {
+          await trx('inv_stock_lots').where({ id: l.id }).update({
+            unit_cost: original * newRate,
+            exchange_rate: newRate,
+            original_currency: (purchase.currency || BASE_CURRENCY).toUpperCase().slice(0, 3),
+            original_unit_cost: round4(original),
+          });
+          rateItemIds.add(l.item_id);
+        }
+        for (const itemId of rateItemIds) await recomputeItemStock(trx, itemId); // average cost follows
+      }
+
       if (newInvoice !== null) {
         // This receipt, or — with applyToSameInvoice — every receipt of this
         // purchase that carried the same old invoice number.
@@ -2148,22 +2248,32 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
         + `lots=${invoiceLotIds.join(',')} ${JSON.stringify(oldInvoice)} -> ${JSON.stringify(newInvoice)}`
         + `${purchaseInvoiceUpdated ? ' (purchase invoice number updated too)' : ''} ${who}`);
     }
+    if (newRate !== null) {
+      console.info(`[inventory] receipt exchange rate changed: purchase=${purchase.id} (${purchase.po_number || '-'}) ${purchase.currency} `
+        + `lots=${rateLots.map((r) => `${r.lot.id}(${r.lot.exchange_rate ?? 'auto'}->${newRate}, unit_cost ${r.lot.unit_cost}->${round4(r.original * newRate)})`).join(',')} ${who}`);
+    }
 
     const saved = await req.db('inv_purchases').where({ id: purchase.id }).first();
     const savedLot = await req.db('inv_stock_lots').where({ id: lot.id }).first();
     req.io.to(req.company.slug).emit('inv:purchase_updated', mapPurchase(saved));
+    for (const itemId of rateItemIds) {
+      const savedItem = await req.db('inv_items').where({ id: itemId }).first();
+      if (savedItem) req.io.to(req.company.slug).emit('inv:item_updated', await mapItemWithUsage(req, savedItem));
+    }
     res.json({
       ...mapPurchase(saved),
       receipt: {
-        lotId: savedLot.id, lotRef: savedLot.lot_ref, purchaseItemId: savedLot.purchase_item_id, itemId: savedLot.item_id,
-        quantityReceived: Number(savedLot.quantity_received),
-        invoiceNumber: savedLot.invoice_number || null,
-        receivedDate: savedLot.received_date, previousReceivedDate: oldDate, createdAt: savedLot.created_at,
+        ...mapReceipt(savedLot),
+        previousReceivedDate: oldDate,
         previousInvoiceNumber: oldInvoice,
+        previousExchangeRate: oldRate,
       },
       // Lots whose invoice number was set by this request ([] when only the date changed).
       updatedLotIds: invoiceLotIds,
       purchaseInvoiceUpdated,
+      // Lots whose exchange rate / unit cost was recalculated ([] when the rate wasn't sent).
+      exchangeRateLotIds: rateLots.map((r) => r.lot.id),
+      warnings: rateWarningList,
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -3008,6 +3118,106 @@ function parseReceivedDate(value, purchase) {
   return { date: s };
 }
 
+// ── Exchange rate entered when receiving a foreign-currency purchase ─────────
+// The user may type the real rate from the invoice; otherwise the automatic
+// rate for the PO's order date is used (as before). The rate used, the PO
+// currency and the lot's landed unit cost in that currency are saved on each
+// lot (sql/patch_inv_stock_lots_exchange_rate.sql) so the rate can be
+// corrected later. INR purchases always use 1.
+const RATE_WARN_DIFF = 0.2; // warn (never block) when > 20% away from the automatic rate
+const RATE_COLUMNS_MISSING = 'Exchange rates on receipts are not set up for this company yet — run sql/patch_inv_stock_lots_exchange_rate.sql on its database.';
+const lotRateColumnsByCompany = new Map();
+async function hasLotRateColumns(req) {
+  const key = req.company?.slug;
+  if (lotRateColumnsByCompany.get(key)) return true;
+  const exists = await req.db.schema.hasColumn('inv_stock_lots', 'exchange_rate');
+  if (exists) lotRateColumnsByCompany.set(key, true);
+  return exists;
+}
+const isBaseCurrencyPurchase = (p) => !p.currency || String(p.currency).toUpperCase() === BASE_CURRENCY;
+const round4 = (n) => Math.round(n * 10000) / 10000;
+
+// { rate: null } when not given, { rate } or { error }.
+function parseExchangeRate(value) {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return { rate: null };
+  const n = typeof value === 'number' ? value : (typeof value === 'string' ? Number(value.trim()) : NaN);
+  if (!Number.isFinite(n) || n <= 0) return { error: 'Exchange rate must be a number greater than 0.' };
+  if (n > 1000000) return { error: 'Exchange rate is too large — enter how many INR one unit of the purchase currency costs.' };
+  return { rate: Math.round(n * 1e6) / 1e6 };
+}
+
+// A warning (never an error) when the entered rate is far from the automatic one.
+function rateWarnings(purchase, rate, autoRate, autoError) {
+  if (autoRate == null) {
+    return [{ code: 'AUTO_RATE_UNAVAILABLE', message: `Couldn't fetch the automatic ${purchase.currency}→${BASE_CURRENCY} rate to compare with; the rate entered (${rate}) was used.${autoError ? ` (${autoError.message})` : ''}` }];
+  }
+  const diff = (rate - autoRate) / autoRate;
+  if (Math.abs(diff) <= RATE_WARN_DIFF) return [];
+  return [{
+    code: 'RATE_DIFFERS_FROM_AUTO', enteredRate: rate, autoRate,
+    message: `The rate entered (${rate}) is ${Math.round(Math.abs(diff) * 100)}% ${diff > 0 ? 'higher' : 'lower'} than the automatic ${purchase.currency}→${BASE_CURRENCY} rate for the order date (${autoRate}). Please double-check it.`,
+  }];
+}
+
+// Rate for a receipt: INR -> 1; entered rate -> used (automatic rate only
+// fetched to compare, never required); none -> automatic rate (502 if it
+// can't be fetched, exactly as before).
+async function resolveReceiptRate(purchase, rawRate) {
+  if (isBaseCurrencyPurchase(purchase)) return { rate: 1, source: 'base', autoRate: 1, warnings: [] };
+  const parsed = parseExchangeRate(rawRate);
+  if (parsed.error) return { status: 400, error: parsed.error, code: 'INVALID_EXCHANGE_RATE' };
+  let autoRate = null; let autoError = null;
+  try { autoRate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date)); } catch (e) { autoError = e; }
+  if (parsed.rate === null) {
+    if (autoRate == null) {
+      return { status: 502, error: `Couldn't fetch a real ${purchase.currency}->${BASE_CURRENCY} exchange rate — enter the rate from the invoice, or try again shortly. (${autoError?.message || 'no rate'})` };
+    }
+    return { rate: autoRate, source: 'auto', autoRate, warnings: [] };
+  }
+  return { rate: parsed.rate, source: 'manual', autoRate, warnings: rateWarnings(purchase, parsed.rate, autoRate, autoError) };
+}
+
+// A purchase line's landed unit cost in the PO's own currency: unit cost plus
+// the line's freight + import charges spread over the ordered quantity (the
+// same split receiving has always used). × rate = the lot's INR unit cost.
+function landedUnitCostInPoCurrency(line) {
+  const ordered = Number(line.quantity_ordered);
+  const base = Number(line.unit_cost || 0);
+  if (!(ordered > 0)) return base;
+  return (base * ordered + Number(line.freight_cost || 0) + Number(line.import_charges || 0)) / ordered;
+}
+
+// createLot fields for a purchase receipt: INR unit cost, plus — once the
+// columns exist — the rate, currency and pre-conversion cost.
+function receiptLotCost(purchase, line, rate, withRateColumns) {
+  const original = landedUnitCostInPoCurrency(line);
+  return {
+    unitCost: original * rate,
+    ...(withRateColumns ? {
+      exchangeRate: rate,
+      originalCurrency: (purchase.currency || BASE_CURRENCY).toUpperCase().slice(0, 3),
+      originalUnitCost: round4(original),
+    } : {}),
+  };
+}
+
+// GET /purchases/:id/suggested-rate — pre-fills the receive form's rate field.
+router.get('/purchases/:id/suggested-rate', async (req, res) => {
+  try {
+    const purchase = await req.db('inv_purchases').where({ id: req.params.id }).first();
+    if (!purchase) return res.status(404).json({ error: 'Purchase not found' });
+    if (isBaseCurrencyPurchase(purchase)) return res.json({ currency: BASE_CURRENCY, suggestedRate: 1, source: 'base currency' });
+    const orderDate = toDateOnlyString(purchase.order_date);
+    try {
+      const rate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date));
+      res.json({ currency: purchase.currency, suggestedRate: rate, source: 'auto (order date)', orderDate });
+    } catch (e) {
+      // Not fatal: the user can still type the invoice rate.
+      res.json({ currency: purchase.currency, suggestedRate: null, source: null, orderDate, error: `Couldn't fetch the automatic rate: ${e.message}` });
+    }
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 router.post('/purchases/:id/receive', async (req, res) => {
   try {
     const { invoiceNumber, lotRefs } = req.body;
@@ -3019,21 +3229,17 @@ router.post('/purchases/:id/receive', async (req, res) => {
     if (parsedDate.error) return res.status(400).json({ error: parsedDate.error, code: 'INVALID_RECEIVED_DATE' });
     const receivedDate = parsedDate.date; // 'YYYY-MM-DD' or null (= today)
 
-    // Real currency conversion, fetched ONCE here (an external API call has
-    // no business running inside the DB transaction below), using the rate
-    // as of the PO's own order_date — not today's rate; see
-    // utils/currencyConvert.js for why. A purchase already in INR skips
-    // this entirely (fxRate stays 1, zero behavior change). This is the
-    // fix for the real incident where a non-INR purchase's cost was stored
-    // completely unconverted.
-    let fxRate = 1;
-    if (purchase.currency && purchase.currency !== BASE_CURRENCY) {
-      try {
-        fxRate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date));
-      } catch (e) {
-        return res.status(502).json({ error: `Couldn't fetch a real ${purchase.currency}->${BASE_CURRENCY} exchange rate — try again shortly. (${e.message})` });
-      }
-    }
+    // Real currency conversion, worked out ONCE here (an external API call has
+    // no business running inside the DB transaction below): the rate the
+    // user entered from the invoice (body.exchangeRate), else the rate as of
+    // the PO's own order_date — not today's rate; see utils/currencyConvert.js
+    // for why. A purchase already in INR always uses 1 (zero behavior change).
+    // This is the fix for the real incident where a non-INR purchase's cost
+    // was stored completely unconverted.
+    const fx = await resolveReceiptRate(purchase, req.body.exchangeRate);
+    if (fx.error) return res.status(fx.status).json({ error: fx.error, ...(fx.code ? { code: fx.code } : {}) });
+    const fxRate = fx.rate;
+    const withRateColumns = await hasLotRateColumns(req);
 
     const lines = await req.db('inv_purchase_items').where({ purchase_id: req.params.id });
     const touchedItemIds = new Set();
@@ -3048,14 +3254,12 @@ router.post('/purchases/:id/receive', async (req, res) => {
         const outstanding = Number(line.quantity_ordered) - Number(line.quantity_received || 0);
         if (outstanding > 0) {
           await trx('inv_purchase_items').where({ id: line.id }).update({ quantity_received: line.quantity_ordered });
-          const landedUnitCost = (Number(line.unit_cost || 0) * fxRate * Number(line.quantity_ordered)
-            + Number(line.freight_cost || 0) * fxRate + Number(line.import_charges || 0) * fxRate)
-            / Number(line.quantity_ordered);
           const lotId = await createLot(trx, {
             itemId: line.item_id,
             lotRef: (lotRefs && lotRefs[line.id]) || `${purchase.po_number}-${line.id.slice(-6)}`,
             vendorId: purchase.vendor_id, purchaseItemId: line.id,
-            quantity: outstanding, unitCost: landedUnitCost,
+            quantity: outstanding,
+            ...receiptLotCost(purchase, line, fxRate, withRateColumns), // landed cost × rate (+ rate columns)
             receivedDate: receivedDate || new Date(), source: 'purchase',
             invoiceNumber: typeof invoiceNumber === 'string' ? invoiceNumber.trim() : null,
           });
@@ -3082,7 +3286,7 @@ router.post('/purchases/:id/receive', async (req, res) => {
     }
     const saved = await req.db('inv_purchases').where({ id: req.params.id }).first();
     req.io.to(req.company.slug).emit('inv:purchase_updated', mapPurchase(saved));
-    res.json(mapPurchase(saved));
+    res.json({ ...mapPurchase(saved), exchangeRate: fxRate, exchangeRateSource: fx.source, autoExchangeRate: fx.autoRate, warnings: fx.warnings });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -3112,16 +3316,13 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
     if (parsedDate.error) return res.status(400).json({ error: parsedDate.error, code: 'INVALID_RECEIVED_DATE' });
     const receivedDate = parsedDate.date; // 'YYYY-MM-DD' or null (= today)
 
-    // Same real conversion as /receive above — fetched once, before the
-    // transaction, using the rate as of the PO's order_date.
-    let fxRate = 1;
-    if (purchase.currency && purchase.currency !== BASE_CURRENCY) {
-      try {
-        fxRate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date));
-      } catch (e) {
-        return res.status(502).json({ error: `Couldn't fetch a real ${purchase.currency}->${BASE_CURRENCY} exchange rate — try again shortly. (${e.message})` });
-      }
-    }
+    // Same real conversion as /receive above — worked out once, before the
+    // transaction: the entered rate (body.exchangeRate), else the rate as of
+    // the PO's order_date; 1 for INR.
+    const fx = await resolveReceiptRate(purchase, req.body.exchangeRate);
+    if (fx.error) return res.status(fx.status).json({ error: fx.error, ...(fx.code ? { code: fx.code } : {}) });
+    const fxRate = fx.rate;
+    const withRateColumns = await hasLotRateColumns(req);
 
     const existingLines = await req.db('inv_purchase_items').where({ purchase_id: req.params.id });
     const touchedItemIds = new Set();
@@ -3164,14 +3365,12 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
         if (delta === 0) continue;
 
         if (delta > 0) {
-          const landedUnitCost = (Number(line.unit_cost || 0) * fxRate * Number(line.quantity_ordered)
-            + Number(line.freight_cost || 0) * fxRate + Number(line.import_charges || 0) * fxRate)
-            / Number(line.quantity_ordered);
           const lotId = await createLot(trx, {
             itemId: line.item_id,
             lotRef: `${purchase.po_number || purchase.id}-${line.id.slice(-6)}`,
             vendorId: purchase.vendor_id, purchaseItemId: line.id,
-            quantity: delta, unitCost: landedUnitCost,
+            quantity: delta,
+            ...receiptLotCost(purchase, line, fxRate, withRateColumns), // landed cost × rate (+ rate columns)
             receivedDate: receivedDate || new Date(), source: 'purchase',
             invoiceNumber,
           });
@@ -3227,7 +3426,10 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
 
     const saved = await req.db('inv_purchases').where({ id: req.params.id }).first();
     req.io.to(req.company.slug).emit('inv:purchase_updated', mapPurchase(saved));
-    res.json({ ...mapPurchase(saved), items: refreshedLines.map(mapPurchaseItem) });
+    res.json({
+      ...mapPurchase(saved), items: refreshedLines.map(mapPurchaseItem),
+      exchangeRate: fxRate, exchangeRateSource: fx.source, autoExchangeRate: fx.autoRate, warnings: fx.warnings,
+    });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 

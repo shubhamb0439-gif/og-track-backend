@@ -146,7 +146,8 @@ function distributeConsumptionAcrossUnits(consumed, quantityPerUnit, unitCount) 
  * Creates a new lot for an item (received stock, opening balance, or a
  * manual positive correction) and returns the created row's id.
  */
-async function createLot(db, { itemId, lotRef, vendorId, purchaseItemId, quantity, unitCost, receivedDate, source, notes, invoiceNumber }) {
+async function createLot(db, { itemId, lotRef, vendorId, purchaseItemId, quantity, unitCost, receivedDate, source, notes, invoiceNumber,
+  exchangeRate, originalCurrency, originalUnitCost }) {
   const id = 'lot' + Date.now() + Math.random().toString(36).slice(2, 6);
   await db('inv_stock_lots').insert({
     id,
@@ -163,6 +164,10 @@ async function createLot(db, { itemId, lotRef, vendorId, purchaseItemId, quantit
     // Only written when given (purchase receipts) — every other caller
     // (manufacturing, manual adjustments) inserts exactly what it did before.
     ...(invoiceNumber ? { invoice_number: invoiceNumber } : {}),
+    // Purchase receipts only, and only once
+    // sql/patch_inv_stock_lots_exchange_rate.sql has been run (the caller
+    // checks): the rate used and the cost before conversion.
+    ...(exchangeRate != null ? { exchange_rate: exchangeRate, original_currency: originalCurrency || null, original_unit_cost: originalUnitCost } : {}),
   });
   return id;
 }
