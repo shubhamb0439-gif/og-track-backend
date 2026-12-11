@@ -44,7 +44,9 @@ router.post('/', async (req, res) => {
       goal: goal || null,
       extra_json: Object.keys(rest).length ? JSON.stringify(rest) : null,
     });
-    res.json(mapSprint(await req.db('sprints').where({ id }).first()));
+    const saved = mapSprint(await req.db('sprints').where({ id }).first());
+    req.io.to(req.company.slug).emit('sprint:created', saved);
+    res.json(saved);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -62,7 +64,9 @@ router.patch('/:id', async (req, res) => {
     await req.db('sprints').where({ id: req.params.id }).update(upd);
     const row = await req.db('sprints').where({ id: req.params.id }).first();
     if (!row) return res.status(404).json({ error: 'Sprint not found' });
-    res.json(mapSprint(row));
+    const saved = mapSprint(row);
+    req.io.to(req.company.slug).emit('sprint:updated', saved);
+    res.json(saved);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -70,6 +74,7 @@ router.patch('/:id', async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     await req.db('sprints').where({ id: req.params.id }).delete();
+    req.io.to(req.company.slug).emit('sprint:deleted', { id: req.params.id });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
