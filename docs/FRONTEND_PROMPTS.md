@@ -4866,23 +4866,20 @@ specific receiving call — and can be corrected later on that specific receipt,
 exchange-rate fix before it. The OLD way (freight/import on the PO line at creation time) still
 works exactly as before for anyone who doesn't use the new fields — this is purely additive.
 
-**Update (2026-12-11): freight/import are always stored in INR, like unitCost.** Whatever
-currency the PO/invoice is in, the freight/import amount you SEND is in that PO currency (same as
-before) — but what's stored on the receipt, and what you read back as `freightCost`/
-`importCharges`, is always the INR-converted amount, computed with that receipt's own exchange
-rate. The PO-currency amount actually entered is kept too, as `originalFreightCost`/
-`originalImportCharges` (`null` for an INR purchase, or a receipt that predates this field). If
-you later correct the exchange rate on a receipt (or a whole invoice via `applyToSameInvoice`),
-its `freightCost`/`importCharges` are automatically re-converted at the new rate — you never send
-them again just because the rate changed.
+**Update (2026-12-11): freight/import charges are entered directly in INR, and are NEVER
+converted — unlike unit price.** Whoever receives a PO pays the courier/customs bill in rupees
+regardless of what currency the PO/invoice itself is in, so `freightCost`/`importCharges` (at
+receiving, or editing a receipt later) are always rupee amounts, start to finish. Only the unit
+price itself converts via the PO's exchange rate; freight/import are added on top, as entered, no
+conversion either way. If you later correct a receipt's exchange rate, its `freightCost`/
+`importCharges` stay exactly as they were — only the unit-price portion of `unitCost` changes.
 
 ### Before this works: a schema patch
-`sql/patch_inv_stock_lots_receipt_charges.sql` adds four nullable columns —
-`inv_stock_lots.freight_cost`, `import_charges` (INR), `original_freight_cost`,
-`original_import_charges` (PO currency) — needs to run once per tenant database before any of the
-new per-receipt fields below will be accepted. Until it's run, sending them returns `503` with
-`code` absent and a message naming the patch file (same pattern as the exchange-rate columns
-before it).
+`sql/patch_inv_stock_lots_receipt_charges.sql` adds two nullable columns —
+`inv_stock_lots.freight_cost`, `import_charges`, both INR — needs to run once per tenant database
+before any of the new per-receipt fields below will be accepted. Until it's run, sending them
+returns `503` with `code` absent and a message naming the patch file (same pattern as the
+exchange-rate columns before it).
 
 ### 1. PO creation — freight/import are now optional (they already were)
 No change needed here — `freightCost`/`importCharges` on `POST /purchases` and
@@ -4900,9 +4897,12 @@ POST /purchases/:id/receive-lines
   body: { lines: [{ purchaseItemId, quantityReceived, freightCost?, importCharges?, ... }] }
   — applies to just the DELTA this call receives on that line (not its full ordered quantity).
 ```
-Either field can be sent alone or together; omit both for a line to keep using the old PO-line
-amortized share for that receipt (so existing frontend calls need no changes to keep working).
-Both are validated as "0 or more" — a negative value is a 400.
+Both `freightCost`/`importCharges` are entered directly in INR (rupees) — even on a USD/EUR/etc
+PO, since that's genuinely what gets paid for freight/customs. Don't convert them client-side;
+send the rupee figure from the invoice as-is. Either field can be sent alone or together; omit
+both for a line to keep using the old PO-line amortized share for that receipt (so existing
+frontend calls need no changes to keep working). Both are validated as "0 or more" — a negative
+value is a 400.
 
 ### 3. Editing an already-received line's freight/import
 ```
@@ -4919,12 +4919,10 @@ and `chargesUpdated: true/false`.
 
 ### 4. New fields on every receipt
 `GET /purchases/:id/receipts` and the `receipt` object returned by the PATCH above now include
-`freightCost`/`importCharges` (INR) and `originalFreightCost`/`originalImportCharges` (PO
-currency) per receipt — `null` means this lot still uses the old PO-line amortized share (received
-before this feature, or nobody entered them for that receipt). Display `freightCost`/
-`importCharges` directly — they're already in INR, same as every other money figure on the page;
-`originalFreightCost`/`originalImportCharges` are only useful if you want to show "as entered" next
-to the converted amount for a foreign-currency PO.
+`freightCost`/`importCharges` per receipt, always in INR — `null` means this lot still uses the
+old PO-line amortized share (received before this feature, or nobody entered them for that
+receipt). Display them directly, with no conversion — same as every other rupee figure on the
+page.
 
 ### One known, intentional side effect
 The Vendors / Purchase Summary "Delivered Value" figure already accounts for per-receipt charges
@@ -4964,35 +4962,35 @@ Show the per-receipt freightCost/importCharges (when not null) in the receipt hi
 5. Edit the first receipt's freightCost down via the new PATCH — confirm the item's avg cost drops
    accordingly, and the SECOND receipt (INV-B) is untouched.
 
-## 80. Purchases — freight/import charges on a receipt are now always in INR (not the PO's currency)
+## 80. Purchases — freight/import charges on a receipt are ALWAYS entered/shown in INR, never converted
 
-**Status: backend done.** Follow-up to #79. If you already wired up #79's per-receipt freight/
-import fields, there's one behavior change to pick up: what you READ back is now always in INR,
-not the PO's currency.
+**Status: backend done.** Follow-up to #79, and a correction of an earlier draft of this same
+note. The rule is simple: freight/import are rupee amounts, full stop — unlike `unitCost`, they
+are **never** multiplied or divided by any exchange rate, in either direction, on a foreign- or
+local-currency PO alike.
 
 ```
-On a foreign-currency PO (e.g. USD), when entering freight/import charges at receiving
-(POST /purchases/:id/receive's lineCharges, or POST /purchases/:id/receive-lines's per-line
-freightCost/importCharges) or editing them later (PATCH /purchases/:id/receipts/:lotId), you still
-SEND the amount in the PO's own currency — exactly as the invoice states it, no change there.
+Whatever currency a PO/invoice is in (USD, EUR, INR, ...), freightCost/importCharges — whether
+sent when receiving (POST /purchases/:id/receive's lineCharges, or POST
+/purchases/:id/receive-lines's per-line freightCost/importCharges) or edited later (PATCH
+/purchases/:id/receipts/:lotId) — are rupee (INR) amounts. Enter/display exactly what the invoice
+says to pay in INR for freight/customs — no currency conversion, ever, on these two fields. This
+is true going both ways: GET /purchases/:id/receipts and the receipt object from the PATCH above
+return freightCost/importCharges as plain INR numbers too — show them as-is.
 
-But everything you READ BACK changed: GET /purchases/:id/receipts, and the receipt object
-returned by the PATCH above, now return freightCost/importCharges already converted to INR (same
-convention as unitCost) — display them as-is, with no client-side conversion. The amount actually
-entered, before conversion, is now also returned as originalFreightCost/originalImportCharges (PO
-currency) — use these only if you want to show "entered as $500" next to the converted INR figure;
-otherwise ignore them. All four are null when this lot doesn't have its own freight/import (still
-using the PO line's old amortized share) or predates this field.
-
-One more thing: if the receipt's exchange rate is later corrected (exchangeRate on the same PATCH,
-with or without applyToSameInvoice), freightCost/importCharges are automatically re-converted at
-the new rate on every affected receipt — you never need to resend them just because the rate
-changed.
+Only the UNIT PRICE converts via the PO's exchange rate (unchanged from before). If a receipt's
+exchangeRate is corrected later (with or without applyToSameInvoice), only the unit-price portion
+of unitCost changes — freightCost/importCharges on that receipt stay exactly as they were. There
+is no "original currency" version of freight/import to show — INR is the only form these two
+fields ever take.
 ```
 
 ### How to test
-1. Create a USD PO, receive a line with `freightCost: 500, importCharges: 0` and a rate of 85.
-2. `GET /purchases/:id/receipts` — confirm that receipt's `freightCost` is `42500` (500 × 85), not
-   `500`, and `originalFreightCost` is `500`.
-3. Correct that receipt's `exchangeRate` to 90 via the PATCH (no freightCost/importCharges sent) —
-   confirm `freightCost` becomes `45000` (500 × 90) and `originalFreightCost` stays `500`.
+1. Create a USD PO, receive a line with `freightCost: 500, importCharges: 0` (this is ₹500, not
+   $500) at a rate of 85 — confirm the item's landed unit cost includes +500 on top of the
+   rate-converted unit price for that quantity, not +42500.
+2. `GET /purchases/:id/receipts` — confirm that receipt's `freightCost` reads back as exactly
+   `500`.
+3. Correct that receipt's `exchangeRate` to 90 via the PATCH (no freightCost/importCharges sent)
+   — confirm `freightCost` is still `500` afterwards; only the unit-price part of the item's
+   landed cost shifts with the new rate.
