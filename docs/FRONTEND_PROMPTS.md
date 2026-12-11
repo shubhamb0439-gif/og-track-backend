@@ -4793,3 +4793,55 @@ On the Traceability page (lookup-by-serial view, and/or the Assembly detail's pe
 6. Add a document to the assembly (#75's Add Document), then look up one of its units by serial —
    confirm the document appears in the traceability result without navigating to the Assembly
    detail page separately.
+
+---
+
+## 78. BUG — Adding/moving a Story to a Sprint saves but doesn't show up anywhere
+
+**Status: backend fix done, needs frontend wiring to actually take effect.** `stories.js` and
+`sprints.js` were the only two PM modules (vs. `projects.js`, `bugs.js`) that never emitted any
+socket event on create/update/delete — so `POST /stories`, `PATCH /stories/:id`,
+`POST /sprints`, `PATCH /sprints/:id` etc. all genuinely saved (200, "story saved" is real) but
+nothing told a live Sprint board / backlog view to refresh and show the result.
+
+### New socket events (room: the company slug, same as every other module)
+```
+story:created   — payload: the created story (same shape as GET /stories' rows)
+story:updated   — payload: the updated story
+story:deleted   — payload: { id }
+sprint:created  — payload: the created sprint
+sprint:updated  — payload: the updated sprint
+sprint:deleted  — payload: { id }
+```
+
+### New query param
+```
+GET /api/:slug/stories?sprintId=<sprintId>
+```
+Previously only `?projectId=` was recognized — `?sprintId=` now filters server-side too (both can
+be combined). If the Sprint board was fetching ALL stories and filtering client-side by
+`story.sprintId`, that still works and doesn't need to change; if it wants to ask the backend
+directly for just one sprint's stories, it can now use this instead.
+
+```
+Wire up the new story:*/sprint:* socket events (same pattern as however project:*/bug:* are
+already handled) so the Backlog and Sprint Board views refresh themselves — update the story/
+sprint in local state (or refetch) on each event rather than requiring a manual page reload.
+
+Specifically check: after calling POST /stories or PATCH /stories/:id with a sprintId (the "add/
+move story to sprint" action), does the Sprint Board actually show the new story once the
+story:created/story:updated event arrives? If it still doesn't appear even after a manual full
+page refresh (i.e. GET /stories?sprintId=... definitely includes it, confirmed via the Network
+tab), that's a SEPARATE frontend bug — likely the board's own filtering/matching logic — not
+something this socket-event fix covers.
+```
+
+### How to test
+1. Open the Sprint Board for a sprint in one browser tab, open the Backlog in another.
+2. From the Backlog, add a new story directly into that sprint (or move an existing backlog story
+   into it) — confirm the Sprint Board tab updates live, without a manual refresh.
+3. Edit a story already in a sprint (title, points, status) — confirm the Sprint Board reflects
+   the change live.
+4. Delete a story from a sprint — confirm it disappears from the Sprint Board live.
+5. Refresh the Sprint Board from a clean load — confirm `GET /stories?sprintId=...` (or however it
+   fetches) returns exactly that sprint's stories, including ones just added in steps 2-4.
