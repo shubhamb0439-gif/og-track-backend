@@ -424,16 +424,26 @@ async function computePurchaseValueTotals(db) {
   }
 
   // Rates actually used for each receipt (sql/patch_inv_stock_lots_exchange_rate.sql),
-  // per purchase line: [{ qty, rate|null }]. Lots without one use the automatic rate.
+  // and each receipt's own freight/import if it entered them
+  // (sql/patch_inv_stock_lots_receipt_charges.sql), per purchase line:
+  // [{ qty, rate|null, freightCost|null, importCharges|null }]. A lot without
+  // a rate uses the automatic one; without its own freight/import, its share
+  // of the line's amortized total (the only option before that patch).
   const lotRatesByLine = new Map();
+  const hasChargeCols = lines.length && await db.schema.hasColumn('inv_stock_lots', 'freight_cost');
   if (lines.length && await db.schema.hasColumn('inv_stock_lots', 'exchange_rate')) {
     const lineIds = lines.map((l) => l.id);
     for (let i = 0; i < lineIds.length; i += 1000) {
       const lots = await db('inv_stock_lots').whereIn('purchase_item_id', lineIds.slice(i, i + 1000))
-        .andWhere({ source: 'purchase' }).select('purchase_item_id', 'quantity_received', 'exchange_rate');
+        .andWhere({ source: 'purchase' })
+        .select('purchase_item_id', 'quantity_received', 'exchange_rate', ...(hasChargeCols ? ['freight_cost', 'import_charges'] : []));
       for (const l of lots) {
         if (!lotRatesByLine.has(l.purchase_item_id)) lotRatesByLine.set(l.purchase_item_id, []);
-        lotRatesByLine.get(l.purchase_item_id).push({ qty: Number(l.quantity_received || 0), rate: l.exchange_rate != null ? Number(l.exchange_rate) : null });
+        lotRatesByLine.get(l.purchase_item_id).push({
+          qty: Number(l.quantity_received || 0), rate: l.exchange_rate != null ? Number(l.exchange_rate) : null,
+          freightCost: l.freight_cost != null ? Number(l.freight_cost) : null,
+          importCharges: l.import_charges != null ? Number(l.import_charges) : null,
+        });
       }
     }
   }
@@ -463,7 +473,6 @@ async function computePurchaseValueTotals(db) {
       const qtyReceived = Math.max(0, num(line.quantity_received));
       const cost = num(line.unit_cost);
       const charges = num(line.freight_cost) + num(line.import_charges);
-      const share = qtyOrdered > 0 ? Math.min(qtyReceived / qtyOrdered, 1) : 0;
       // Delivered value: the rates actually used on this line's receipts,
       // weighted by quantity received (automatic rate for older receipts).
       const lineLots = (lotRatesByLine.get(line.id) || []).filter((x) => x.qty > 0);
@@ -475,7 +484,15 @@ async function computePurchaseValueTotals(db) {
       } else if (deliveredRate == null) {
         deliveredRate = orderedRate; // nothing received on this line, so its delivered value is 0 anyway
       }
-      delivered += round2(qtyReceived * cost + charges * share) * deliveredRate;
+      // Delivered charges: each lot's OWN freight/import if it entered them
+      // at receiving, else that lot's share of the line's amortized total —
+      // so a line mixing old-style and per-receipt lots still adds up right.
+      const deliveredCharges = lineLots.length
+        ? lineLots.reduce((s, x) => s + (x.freightCost != null || x.importCharges != null
+            ? (x.freightCost || 0) + (x.importCharges || 0)
+            : (qtyOrdered > 0 ? charges * (x.qty / qtyOrdered) : 0)), 0)
+        : 0;
+      delivered += round2(qtyReceived * cost + deliveredCharges) * deliveredRate;
       ordered += (cost * qtyOrdered + charges) * orderedRate;
     }
     if (!priceable) continue;
@@ -2081,6 +2098,12 @@ const mapReceipt = (l) => ({
   exchangeRate: l.exchange_rate != null ? Number(l.exchange_rate) : null,
   originalCurrency: l.original_currency || null,
   originalUnitCost: l.original_unit_cost != null ? Number(l.original_unit_cost) : null,
+  // This receipt's own freight/import (sql/patch_inv_stock_lots_receipt_charges.sql),
+  // in the PO's currency — null when this lot still uses the PO line's
+  // amortized share instead (received before this feature, or nobody
+  // entered them for this receipt).
+  freightCost: l.freight_cost != null ? Number(l.freight_cost) : null,
+  importCharges: l.import_charges != null ? Number(l.import_charges) : null,
 });
 
 // GET /purchases/:id/receipts — receipt history for a purchase: one row per
@@ -2117,6 +2140,15 @@ router.get('/purchases/:id/receipts', async (req, res) => {
 //   received before the rate was recorded get their original cost from the
 //   purchase line (unit cost + freight/import share, in the PO currency).
 //   A rate > 20% away from the automatic one gives a warning, never an error.
+// - freightCost / importCharges (sql/patch_inv_stock_lots_receipt_charges.sql):
+//   this ONE receipt's own freight/import, in the PO currency — unlike
+//   exchangeRate, never broadcast to other receipts under applyToSameInvoice,
+//   since each receipt's charges are its own invoice amount, not a rate that
+//   applies uniformly across a shipment. original_unit_cost becomes the PO
+//   line's unit cost plus (freightCost + importCharges) ÷ this lot's own
+//   received quantity; unit_cost = that × this lot's exchange rate (its own,
+//   if set, else the automatic rate for the PO's order date). The item's
+//   stock/average cost is recomputed.
 // Quantities, dates (unless receivedDate is sent) and stock levels never
 // change. Inventory has no audit table, so each change (old, new, user) is
 // written to the server log.
@@ -2128,8 +2160,10 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
     const dateGiven = b.receivedDate !== undefined;
     const invoiceGiven = b.invoiceNumber !== undefined;
     const rateGiven = b.exchangeRate !== undefined;
-    if (!dateGiven && !invoiceGiven && !rateGiven) {
-      return res.status(400).json({ error: 'Send receivedDate, invoiceNumber and/or exchangeRate to change.', code: 'NOTHING_TO_UPDATE' });
+    const freightGiven = b.freightCost !== undefined;
+    const importGiven = b.importCharges !== undefined;
+    if (!dateGiven && !invoiceGiven && !rateGiven && !freightGiven && !importGiven) {
+      return res.status(400).json({ error: 'Send receivedDate, invoiceNumber, exchangeRate, freightCost and/or importCharges to change.', code: 'NOTHING_TO_UPDATE' });
     }
     let newRate = null;
     if (rateGiven) {
@@ -2141,6 +2175,23 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
       if (parsedRate.rate === null) return res.status(400).json({ error: 'Exchange rate cannot be empty.', code: 'INVALID_EXCHANGE_RATE' });
       if (!(await hasLotRateColumns(req))) return res.status(503).json({ error: RATE_COLUMNS_MISSING });
       newRate = parsedRate.rate;
+    }
+    let newFreight = null;
+    let newImportCharges = null;
+    if (freightGiven || importGiven) {
+      if (!(await hasLotChargeColumns(req))) return res.status(503).json({ error: CHARGE_COLUMNS_MISSING });
+      if (freightGiven) {
+        const parsed = parseChargeAmount(b.freightCost, 'Freight charges');
+        if (parsed.error) return res.status(400).json({ error: parsed.error, code: 'INVALID_FREIGHT_COST' });
+        if (parsed.value === null) return res.status(400).json({ error: 'Freight charges cannot be empty.', code: 'INVALID_FREIGHT_COST' });
+        newFreight = parsed.value;
+      }
+      if (importGiven) {
+        const parsed = parseChargeAmount(b.importCharges, 'Import charges');
+        if (parsed.error) return res.status(400).json({ error: parsed.error, code: 'INVALID_IMPORT_CHARGES' });
+        if (parsed.value === null) return res.status(400).json({ error: 'Import charges cannot be empty.', code: 'INVALID_IMPORT_CHARGES' });
+        newImportCharges = parsed.value;
+      }
     }
 
     let newDate = null;
@@ -2194,10 +2245,48 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
       rateWarningList = rateWarnings(purchase, newRate, autoRate, autoError);
     }
 
+    // Freight/import charges: unlike exchangeRate, this never broadcasts to
+    // other lots (see the function comment above) — only THIS receipt. The
+    // new landed cost (PO currency) is the PO line's own unit cost plus
+    // whichever of freight/import changed, keeping whatever wasn't sent as
+    // this lot already had (0 if it predates the charges patch and never had
+    // one). If exchangeRate was ALSO sent this call, that new rate is used
+    // here instead of the lot's own — so one request can correct both
+    // together consistently; otherwise the lot's own rate (or the automatic
+    // one, for a lot received before rates were recorded) is used.
+    let chargeUpdate = null;
+    const oldFreight = lot.freight_cost != null ? Number(lot.freight_cost) : null;
+    const oldImportCharges = lot.import_charges != null ? Number(lot.import_charges) : null;
+    if (newFreight !== null || newImportCharges !== null) {
+      const effectiveFreight = newFreight !== null ? newFreight : (oldFreight || 0);
+      const effectiveImportCharges = newImportCharges !== null ? newImportCharges : (oldImportCharges || 0);
+      const qty = Number(lot.quantity_received);
+      let rate = newRate !== null ? newRate : (lot.exchange_rate != null ? Number(lot.exchange_rate) : null);
+      if (rate === null) {
+        if (isBaseCurrencyPurchase(purchase)) {
+          rate = 1;
+        } else {
+          try { rate = await getHistoricalRate(purchase.currency, new Date(purchase.order_date)); }
+          catch (e) {
+            return res.status(502).json({
+              error: `Couldn't price this receipt — it has no exchange rate on file and the automatic ${purchase.currency}->${BASE_CURRENCY} rate couldn't be fetched (${e.message}). Send exchangeRate along with this change.`,
+              code: 'NO_RATE_FOR_CHARGES',
+            });
+          }
+        }
+      }
+      const original = Number(line.unit_cost || 0) + (qty > 0 ? (effectiveFreight + effectiveImportCharges) / qty : 0);
+      chargeUpdate = { freightCost: effectiveFreight, importCharges: effectiveImportCharges, original, rate };
+    }
+    // When this same lot is also getting a charge update, that write already
+    // folds in the (possibly new) rate — skip it here so the two writes don't
+    // race each other inside the transaction below.
+    const rateLotsToWrite = chargeUpdate ? rateLots.filter((r) => r.lot.id !== lot.id) : rateLots;
+
     await req.db.transaction(async (trx) => {
       if (newRate !== null) {
         // unit_cost = cost in the PO currency × new rate; quantities untouched.
-        for (const { lot: l, original } of rateLots) {
+        for (const { lot: l, original } of rateLotsToWrite) {
           await trx('inv_stock_lots').where({ id: l.id }).update({
             unit_cost: original * newRate,
             exchange_rate: newRate,
@@ -2206,8 +2295,22 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
           });
           rateItemIds.add(l.item_id);
         }
-        for (const itemId of rateItemIds) await recomputeItemStock(trx, itemId); // average cost follows
       }
+
+      if (chargeUpdate) {
+        await trx('inv_stock_lots').where({ id: lot.id }).update({
+          freight_cost: chargeUpdate.freightCost,
+          import_charges: chargeUpdate.importCharges,
+          unit_cost: chargeUpdate.original * chargeUpdate.rate,
+          original_unit_cost: round4(chargeUpdate.original),
+          ...(newRate !== null ? {
+            exchange_rate: chargeUpdate.rate,
+            original_currency: (purchase.currency || BASE_CURRENCY).toUpperCase().slice(0, 3),
+          } : {}),
+        });
+        rateItemIds.add(lot.item_id);
+      }
+      for (const itemId of rateItemIds) await recomputeItemStock(trx, itemId); // average cost follows
 
       if (newInvoice !== null) {
         // This receipt, or — with applyToSameInvoice — every receipt of this
@@ -2252,6 +2355,11 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
       console.info(`[inventory] receipt exchange rate changed: purchase=${purchase.id} (${purchase.po_number || '-'}) ${purchase.currency} `
         + `lots=${rateLots.map((r) => `${r.lot.id}(${r.lot.exchange_rate ?? 'auto'}->${newRate}, unit_cost ${r.lot.unit_cost}->${round4(r.original * newRate)})`).join(',')} ${who}`);
     }
+    if (chargeUpdate) {
+      console.info(`[inventory] receipt freight/import changed: purchase=${purchase.id} (${purchase.po_number || '-'}) lot=${lot.id} `
+        + `freight ${oldFreight ?? 'none'}->${chargeUpdate.freightCost}, import ${oldImportCharges ?? 'none'}->${chargeUpdate.importCharges}, `
+        + `unit_cost ${lot.unit_cost}->${round4(chargeUpdate.original * chargeUpdate.rate)} ${who}`);
+    }
 
     const saved = await req.db('inv_purchases').where({ id: purchase.id }).first();
     const savedLot = await req.db('inv_stock_lots').where({ id: lot.id }).first();
@@ -2267,12 +2375,18 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
         previousReceivedDate: oldDate,
         previousInvoiceNumber: oldInvoice,
         previousExchangeRate: oldRate,
+        previousFreightCost: oldFreight,
+        previousImportCharges: oldImportCharges,
       },
       // Lots whose invoice number was set by this request ([] when only the date changed).
       updatedLotIds: invoiceLotIds,
       purchaseInvoiceUpdated,
       // Lots whose exchange rate / unit cost was recalculated ([] when the rate wasn't sent).
       exchangeRateLotIds: rateLots.map((r) => r.lot.id),
+      // true when this receipt's own freight/import (and therefore its unit
+      // cost) was just recalculated ([] would be misleading here — it's
+      // always exactly this one lot, never broadcast — see the route comment).
+      chargesUpdated: !!chargeUpdate,
       warnings: rateWarningList,
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -3178,19 +3292,33 @@ async function resolveReceiptRate(purchase, rawRate) {
 }
 
 // A purchase line's landed unit cost in the PO's own currency: unit cost plus
-// the line's freight + import charges spread over the ordered quantity (the
-// same split receiving has always used). × rate = the lot's INR unit cost.
-function landedUnitCostInPoCurrency(line) {
-  const ordered = Number(line.quantity_ordered);
+// freight + import charges. Two ways to get the charges, in order:
+//  - receiptCharges ({ qty, freightCost, importCharges }, this receipt's own
+//    freight/import, sql/patch_inv_stock_lots_receipt_charges.sql): divided
+//    over `qty` (the quantity actually being received in THIS call) — so a PO
+//    received across several invoices can give each invoice's batch its own
+//    charges, instead of every batch sharing one PO-wide average.
+//  - otherwise, the PO line's freight_cost/import_charges spread over the
+//    full ordered quantity (the only option before receiptCharges existed,
+//    and still what's used for a receipt where nobody entered them).
+// × rate = the lot's INR unit cost.
+function landedUnitCostInPoCurrency(line, receiptCharges) {
   const base = Number(line.unit_cost || 0);
+  if (receiptCharges && Number(receiptCharges.qty) > 0) {
+    const perUnit = (Number(receiptCharges.freightCost || 0) + Number(receiptCharges.importCharges || 0)) / Number(receiptCharges.qty);
+    return base + perUnit;
+  }
+  const ordered = Number(line.quantity_ordered);
   if (!(ordered > 0)) return base;
   return (base * ordered + Number(line.freight_cost || 0) + Number(line.import_charges || 0)) / ordered;
 }
 
 // createLot fields for a purchase receipt: INR unit cost, plus — once the
-// columns exist — the rate, currency and pre-conversion cost.
-function receiptLotCost(purchase, line, rate, withRateColumns) {
-  const original = landedUnitCostInPoCurrency(line);
+// columns exist — the rate/currency/pre-conversion cost, and (when this
+// receipt entered its own freight/import) that charge total on the lot
+// itself, so it can be corrected later without guessing what was entered.
+function receiptLotCost(purchase, line, rate, withRateColumns, receiptCharges) {
+  const original = landedUnitCostInPoCurrency(line, receiptCharges);
   return {
     unitCost: original * rate,
     ...(withRateColumns ? {
@@ -3198,7 +3326,32 @@ function receiptLotCost(purchase, line, rate, withRateColumns) {
       originalCurrency: (purchase.currency || BASE_CURRENCY).toUpperCase().slice(0, 3),
       originalUnitCost: round4(original),
     } : {}),
+    ...(receiptCharges ? {
+      freightCost: Number(receiptCharges.freightCost || 0),
+      importCharges: Number(receiptCharges.importCharges || 0),
+    } : {}),
   };
+}
+
+// { value } (a number >= 0, or null when not sent) or { error }.
+function parseChargeAmount(value, label) {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return { value: null };
+  const n = typeof value === 'number' ? value : Number(String(value).trim());
+  if (!Number.isFinite(n) || n < 0) return { error: `${label} must be 0 or more.` };
+  return { value: Math.round(n * 100) / 100 };
+}
+
+// Whether this company's DB has freight_cost/import_charges on inv_stock_lots
+// (sql/patch_inv_stock_lots_receipt_charges.sql) — same cached-check pattern
+// as hasLotRateColumns, just for the charges patch instead of the rate one.
+const CHARGE_COLUMNS_MISSING = 'Per-receipt freight/import charges are not set up for this company yet — run sql/patch_inv_stock_lots_receipt_charges.sql on its database.';
+const lotChargeColumnsByCompany = new Map();
+async function hasLotChargeColumns(req) {
+  const key = req.company?.slug;
+  if (lotChargeColumnsByCompany.get(key)) return true;
+  const exists = await req.db.schema.hasColumn('inv_stock_lots', 'freight_cost');
+  if (exists) lotChargeColumnsByCompany.set(key, true);
+  return exists;
 }
 
 // GET /purchases/:id/suggested-rate — pre-fills the receive form's rate field.
@@ -3220,7 +3373,7 @@ router.get('/purchases/:id/suggested-rate', async (req, res) => {
 
 router.post('/purchases/:id/receive', async (req, res) => {
   try {
-    const { invoiceNumber, lotRefs } = req.body;
+    const { invoiceNumber, lotRefs, lineCharges } = req.body;
     const purchase = await req.db('inv_purchases').where({ id: req.params.id }).first();
     if (!purchase) return res.status(404).json({ error: 'Purchase not found' });
     if (purchase.status === 'received') return res.status(400).json({ error: 'Already received.' });
@@ -3241,6 +3394,25 @@ router.post('/purchases/:id/receive', async (req, res) => {
     const fxRate = fx.rate;
     const withRateColumns = await hasLotRateColumns(req);
 
+    // Optional, per line: { [purchaseItemId]: { freightCost, importCharges } }
+    // — this receipt's own freight/import (sql/patch_inv_stock_lots_receipt_charges.sql),
+    // divided over whatever that line actually receives in this call rather
+    // than its full ordered quantity. A line with nothing in lineCharges
+    // keeps using its PO line's amortized share, exactly as before.
+    const chargesByLine = new Map();
+    if (lineCharges && typeof lineCharges === 'object') {
+      if (!(await hasLotChargeColumns(req))) return res.status(503).json({ error: CHARGE_COLUMNS_MISSING });
+      for (const [lineId, c] of Object.entries(lineCharges)) {
+        const freight = parseChargeAmount(c?.freightCost, 'Freight charges');
+        if (freight.error) return res.status(400).json({ error: freight.error });
+        const imp = parseChargeAmount(c?.importCharges, 'Import charges');
+        if (imp.error) return res.status(400).json({ error: imp.error });
+        if (freight.value !== null || imp.value !== null) {
+          chargesByLine.set(lineId, { freightCost: freight.value || 0, importCharges: imp.value || 0 });
+        }
+      }
+    }
+
     const lines = await req.db('inv_purchase_items').where({ purchase_id: req.params.id });
     const touchedItemIds = new Set();
 
@@ -3254,12 +3426,14 @@ router.post('/purchases/:id/receive', async (req, res) => {
         const outstanding = Number(line.quantity_ordered) - Number(line.quantity_received || 0);
         if (outstanding > 0) {
           await trx('inv_purchase_items').where({ id: line.id }).update({ quantity_received: line.quantity_ordered });
+          const lineCharge = chargesByLine.get(line.id);
           const lotId = await createLot(trx, {
             itemId: line.item_id,
             lotRef: (lotRefs && lotRefs[line.id]) || `${purchase.po_number}-${line.id.slice(-6)}`,
             vendorId: purchase.vendor_id, purchaseItemId: line.id,
             quantity: outstanding,
-            ...receiptLotCost(purchase, line, fxRate, withRateColumns), // landed cost × rate (+ rate columns)
+            // landed cost × rate (+ rate columns, + this receipt's own freight/import if given)
+            ...receiptLotCost(purchase, line, fxRate, withRateColumns, lineCharge ? { ...lineCharge, qty: outstanding } : null),
             receivedDate: receivedDate || new Date(), source: 'purchase',
             invoiceNumber: typeof invoiceNumber === 'string' ? invoiceNumber.trim() : null,
           });
@@ -3353,6 +3527,26 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
       return res.status(409).json({ error: 'Received quantities were changed since this form was opened. Reload the purchase and try again.', code: 'RECEIVED_QUANTITY_CHANGED' });
     }
 
+    // Optional per line: freightCost/importCharges on a `lines[]` entry —
+    // this receipt's own freight/import (sql/patch_inv_stock_lots_receipt_charges.sql),
+    // divided over just that line's delta (the quantity received in THIS
+    // call), not its full ordered quantity. A line without them keeps using
+    // its PO line's amortized share, exactly as before.
+    const chargesByLine = new Map();
+    const anyChargesGiven = lines.some((u) => u.freightCost !== undefined || u.importCharges !== undefined);
+    if (anyChargesGiven) {
+      if (!(await hasLotChargeColumns(req))) return res.status(503).json({ error: CHARGE_COLUMNS_MISSING });
+      for (const update of lines) {
+        const freight = parseChargeAmount(update.freightCost, 'Freight charges');
+        if (freight.error) return res.status(400).json({ error: freight.error });
+        const imp = parseChargeAmount(update.importCharges, 'Import charges');
+        if (imp.error) return res.status(400).json({ error: imp.error });
+        if (freight.value !== null || imp.value !== null) {
+          chargesByLine.set(update.purchaseItemId, { freightCost: freight.value || 0, importCharges: imp.value || 0 });
+        }
+      }
+    }
+
     // Same atomicity guarantee as /receive above: line update, lot
     // creation/consumption, and the purchase's resulting status all commit
     // or roll back together.
@@ -3365,12 +3559,14 @@ router.post('/purchases/:id/receive-lines', async (req, res) => {
         if (delta === 0) continue;
 
         if (delta > 0) {
+          const lineCharge = chargesByLine.get(line.id);
           const lotId = await createLot(trx, {
             itemId: line.item_id,
             lotRef: `${purchase.po_number || purchase.id}-${line.id.slice(-6)}`,
             vendorId: purchase.vendor_id, purchaseItemId: line.id,
             quantity: delta,
-            ...receiptLotCost(purchase, line, fxRate, withRateColumns), // landed cost × rate (+ rate columns)
+            // landed cost × rate (+ rate columns, + this receipt's own freight/import if given)
+            ...receiptLotCost(purchase, line, fxRate, withRateColumns, lineCharge ? { ...lineCharge, qty: delta } : null),
             receivedDate: receivedDate || new Date(), source: 'purchase',
             invoiceNumber,
           });
@@ -3630,5 +3826,11 @@ router.post('/backfill-lot-vendors', async (req, res) => {
     res.json({ checked: orphanLots.length, fixed });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
+
+// Exposed for unit testing only (test/purchaseReceiptCharges.test.js) —
+// everything else still gets the router itself, exactly as before.
+router.landedUnitCostInPoCurrency = landedUnitCostInPoCurrency;
+router.receiptLotCost = receiptLotCost;
+router.parseChargeAmount = parseChargeAmount;
 
 module.exports = router;

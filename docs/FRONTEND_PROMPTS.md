@@ -4845,3 +4845,106 @@ something this socket-event fix covers.
 4. Delete a story from a sprint — confirm it disappears from the Sprint Board live.
 5. Refresh the Sprint Board from a clean load — confirm `GET /stories?sprintId=...` (or however it
    fetches) returns exactly that sprint's stories, including ones just added in steps 2-4.
+
+---
+
+## 79. Purchases — enter freight/import charges when RECEIVING (per invoice), not when creating the PO; edit them later on an already-received line
+
+**Status: backend done, needs a schema patch run first (see "Before this works" below), then
+frontend wiring.** Today freight/import charges are entered once, at PO creation, on the PO line
+— and spread evenly across the line's FULL ordered quantity, no matter how many separate
+deliveries/invoices that line is actually received across. So a PO for 20 units of "Control
+Card", received as 10 units against Invoice A and 10 units against Invoice B, had BOTH batches
+charged the exact same per-unit freight/import share — even if Invoice A and Invoice B had
+completely different freight/import amounts. This also meant an already-received line's
+freight/import was effectively frozen — `PATCH /purchases/:purchaseId/items/:lineId` could edit
+the PO line's freight/import fields, but that never touched the lot(s) already created from it, so
+editing it changed nothing about stock value.
+
+Now freight/import can be entered PER RECEIPT instead — divided only across the quantity in that
+specific receiving call — and can be corrected later on that specific receipt, same as the
+exchange-rate fix before it. The OLD way (freight/import on the PO line at creation time) still
+works exactly as before for anyone who doesn't use the new fields — this is purely additive.
+
+### Before this works: a schema patch
+`sql/patch_inv_stock_lots_receipt_charges.sql` adds two new nullable columns
+(`inv_stock_lots.freight_cost`, `inv_stock_lots.import_charges`) — needs to run once per tenant
+database before any of the new per-receipt fields below will be accepted. Until it's run, sending
+them returns `503` with `code` absent and a message naming the patch file (same pattern as the
+exchange-rate columns before it).
+
+### 1. PO creation — freight/import are now optional (they already were)
+No change needed here — `freightCost`/`importCharges` on `POST /purchases` and
+`POST /purchases/:id/items` were already optional (defaulting to 0). If the new workflow is "don't
+enter freight/import at PO creation at all", the create-PO form can simply stop showing those
+fields (or keep them as an optional up-front estimate — both are supported).
+
+### 2. Receiving — new optional per-line charges
+```
+POST /purchases/:id/receive
+  body: { ..., lineCharges: { [purchaseItemId]: { freightCost, importCharges } } }
+  — applies to the full outstanding quantity /receive always completes for that line.
+
+POST /purchases/:id/receive-lines
+  body: { lines: [{ purchaseItemId, quantityReceived, freightCost?, importCharges?, ... }] }
+  — applies to just the DELTA this call receives on that line (not its full ordered quantity).
+```
+Either field can be sent alone or together; omit both for a line to keep using the old PO-line
+amortized share for that receipt (so existing frontend calls need no changes to keep working).
+Both are validated as "0 or more" — a negative value is a 400.
+
+### 3. Editing an already-received line's freight/import
+```
+PATCH /purchases/:id/receipts/:lotId
+  body: { freightCost?, importCharges?, ... same as the existing exchangeRate/date/invoiceNumber edit }
+```
+Recalculates that one receipt's landed unit cost (and the item's stock/average cost) from the PO
+line's unit price plus the new freight/import, divided by that receipt's own received quantity.
+Unlike `exchangeRate`, freight/import edits are **never** broadcast via `applyToSameInvoice` to
+other receipts under the same invoice number — each receipt's charges are its own invoice amount,
+not a rate that applies uniformly across a shipment. Edit each receipt separately if more than one
+needs correcting. Response gains `receipt.previousFreightCost`, `receipt.previousImportCharges`,
+and `chargesUpdated: true/false`.
+
+### 4. New fields on every receipt
+`GET /purchases/:id/receipts` and the `receipt` object returned by the PATCH above now include
+`freightCost`/`importCharges` per receipt — `null` means this lot still uses the old PO-line
+amortized share (received before this feature, or nobody entered them for that receipt).
+
+### One known, intentional side effect
+The Vendors / Purchase Summary "Delivered Value" figure already accounts for per-receipt charges
+when present (sums each lot's own freight/import, falling back to the old amortized share per lot
+otherwise) — no frontend change needed there. "Ordered Value" (the upfront estimate of what the
+whole PO will cost) still comes from the PO line's own freight_cost/import_charges fields — if
+those are left at 0 under the new workflow, the ordered-value estimate simply won't include a
+freight/import guess until something's actually received. That's expected, not a bug: you don't
+really know an invoice's freight before the invoice exists.
+
+```
+Add freight/import charge inputs to the receiving flow (the "Receive" / partial-receive dialog,
+whichever handles POST /purchases/:id/receive and /receive-lines), per line, alongside the
+existing invoice number / received date / exchange rate inputs — not on the create-PO form
+anymore (that form can drop those fields, or keep them as an optional estimate, your call).
+
+Also add an edit affordance on an already-received line (in the Purchase detail / receipt history
+view) to correct freightCost/importCharges after the fact via PATCH /purchases/:id/receipts/:lotId
+— same place/pattern as the existing "correct the exchange rate" edit, but call out clearly in the
+UI that this only affects the ONE receipt being edited, never other receipts sharing that invoice
+(no applyToSameInvoice equivalent for these two fields).
+
+Show the per-receipt freightCost/importCharges (when not null) in the receipt history list — GET
+/purchases/:id/receipts already returns them per row.
+```
+
+### How to test
+1. Create a PO for 20 units of an item, leaving freight/import at 0 (or omitted).
+2. Receive 10 units via `/receive-lines` with `freightCost: 500, importCharges: 300` on that line
+   (and an invoice number, e.g. "INV-A") — confirm the item's avg cost rose by (500+300)/10 = 80
+   per unit for those 10, via `GET /items/:id` or the stock value shown.
+3. Receive the other 10 later with a different invoice ("INV-B") and `freightCost: 100,
+   importCharges: 0` — confirm THIS batch's landed cost only picked up 100/10 = 10 per unit, not
+   the same 80 as the first batch.
+4. Open the receipt history (`GET /purchases/:id/receipts`) — confirm each receipt shows its own
+   freightCost/importCharges.
+5. Edit the first receipt's freightCost down via the new PATCH — confirm the item's avg cost drops
+   accordingly, and the SECOND receipt (INV-B) is untouched.
