@@ -2296,7 +2296,8 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
         }
       }
       const original = Number(line.unit_cost || 0); // PO-currency unit price only — charges are INR, added below unconverted
-      chargeUpdate = { freightCost: effectiveFreight, importCharges: effectiveImportCharges, original, rate };
+      const chargeQty = Number(lot.quantity_received || 0);
+      chargeUpdate = { freightCost: effectiveFreight, importCharges: effectiveImportCharges, original, rate, qty: chargeQty };
     }
     // When this same lot is also getting a charge update, that write already
     // folds in the (possibly new) rate — skip it here so the two writes don't
@@ -2311,8 +2312,9 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
         for (const { lot: l, original } of rateLotsToWrite) {
           const ownFreight = l.freight_cost != null ? Number(l.freight_cost) : 0;
           const ownImportCharges = l.import_charges != null ? Number(l.import_charges) : 0;
+          const ownQty = Number(l.quantity_received || 0);
           await trx('inv_stock_lots').where({ id: l.id }).update({
-            unit_cost: original * newRate + ownFreight + ownImportCharges,
+            unit_cost: original * newRate + (ownQty > 0 ? (ownFreight + ownImportCharges) / ownQty : 0),
             exchange_rate: newRate,
             original_currency: (purchase.currency || BASE_CURRENCY).toUpperCase().slice(0, 3),
             original_unit_cost: round4(original),
@@ -2325,7 +2327,8 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
         await trx('inv_stock_lots').where({ id: lot.id }).update({
           freight_cost: chargeUpdate.freightCost,
           import_charges: chargeUpdate.importCharges,
-          unit_cost: chargeUpdate.original * chargeUpdate.rate + chargeUpdate.freightCost + chargeUpdate.importCharges,
+          unit_cost: chargeUpdate.original * chargeUpdate.rate
+            + (chargeUpdate.qty > 0 ? (chargeUpdate.freightCost + chargeUpdate.importCharges) / chargeUpdate.qty : 0),
           original_unit_cost: round4(chargeUpdate.original),
           ...(newRate !== null ? {
             exchange_rate: chargeUpdate.rate,
@@ -2377,12 +2380,17 @@ router.patch('/purchases/:id/receipts/:lotId', async (req, res) => {
     }
     if (newRate !== null) {
       console.info(`[inventory] receipt exchange rate changed: purchase=${purchase.id} (${purchase.po_number || '-'}) ${purchase.currency} `
-        + `lots=${rateLots.map((r) => `${r.lot.id}(${r.lot.exchange_rate ?? 'auto'}->${newRate}, unit_cost ${r.lot.unit_cost}->${round4(r.original * newRate)})`).join(',')} ${who}`);
+        + `lots=${rateLots.map((r) => {
+          const rQty = Number(r.lot.quantity_received || 0);
+          const rCharges = rQty > 0 ? ((Number(r.lot.freight_cost || 0) + Number(r.lot.import_charges || 0)) / rQty) : 0;
+          return `${r.lot.id}(${r.lot.exchange_rate ?? 'auto'}->${newRate}, unit_cost ${r.lot.unit_cost}->${round4(r.original * newRate + rCharges)})`;
+        }).join(',')} ${who}`);
     }
     if (chargeUpdate) {
       console.info(`[inventory] receipt freight/import changed: purchase=${purchase.id} (${purchase.po_number || '-'}) lot=${lot.id} `
         + `freight ${oldFreight ?? 'none'}->${chargeUpdate.freightCost}, import ${oldImportCharges ?? 'none'}->${chargeUpdate.importCharges}, `
-        + `unit_cost ${lot.unit_cost}->${round4(chargeUpdate.original * chargeUpdate.rate)} ${who}`);
+        + `unit_cost ${lot.unit_cost}->${round4(chargeUpdate.original * chargeUpdate.rate
+          + (chargeUpdate.qty > 0 ? (chargeUpdate.freightCost + chargeUpdate.importCharges) / chargeUpdate.qty : 0))} ${who}`);
     }
 
     const saved = await req.db('inv_purchases').where({ id: purchase.id }).first();
