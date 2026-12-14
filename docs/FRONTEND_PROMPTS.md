@@ -4994,3 +4994,46 @@ fields ever take.
 3. Correct that receipt's `exchangeRate` to 90 via the PATCH (no freightCost/importCharges sent)
    — confirm `freightCost` is still `500` afterwards; only the unit-price part of the item's
    landed cost shifts with the new rate.
+
+## 81. BUG — Purchase receipt "subtotal" ignores freight/import charges entirely
+
+**Status: backend already correct — this is a frontend-only fix.** On the Edit Purchase modal's
+Receipts list, each receipt row shows a small subtotal under the Qty column (e.g. `₹78,30,845.00`
+under `20`), next to a separate `Freight / Import` column (e.g. `₹1,71,894.00 / ₹6,70,095.34`).
+The subtotal is wrong: it's computed as `unit price × rate × qty` only — it never adds in that
+same row's own freight/import, even though they're saved and showing right next to it. For the
+example above, the subtotal shows `₹78,30,845.00` but should show `₹86,72,834.34`
+(`78,30,845 + 1,71,894 + 6,70,095.34`).
+
+```
+On the Edit Purchase modal's Receipts list (the table with Qty / Invoice No. / Rate / Freight
+/ Import columns, fed by GET /purchases/:id/receipts), the small subtotal shown under each row's
+Qty value is wrong — it's being computed client-side as unit price × exchange rate × quantity,
+which silently drops that receipt's own freight/import even when they're non-zero (visible in the
+same row's Freight / Import column).
+
+Fix: stop recomputing this subtotal from the PO line's unit price. Each receipt object already
+returns a `unitCost` field (GET /purchases/:id/receipts) that is the correct fully-landed per-unit
+cost in INR — unit price already converted by that receipt's exchange rate, PLUS that receipt's
+own freight/import (entered directly in INR, never converted) already divided in. The row's
+subtotal should simply be `receipt.unitCost × receipt.quantityReceived`. Do the same wherever else
+a per-receipt total/subtotal is shown from this same receipts list (if anywhere else duplicates
+this calculation) — there should be exactly one source of truth: unitCost × quantityReceived, no
+separate client-side formula.
+
+Do NOT touch the PO-line–level "Correct received total" section (Unit Cost / Freight Charges /
+Import Charges / Subtotal fields, used to edit dbo.inv_purchase_items) — that's a different,
+older feature (PO-line-level freight/import, PATCH /purchases/:purchaseId/items/:lineId) and is
+unrelated to this bug.
+```
+
+### How to test
+Using the same PO/receipt from the bug report: a receipt with qty 20, unit price $4115, rate
+₹95.15/USD, freight ₹1,71,894.00, import ₹6,70,095.34.
+1. Open the Edit Purchase modal's Receipts list for that PO line.
+2. Confirm the subtotal shown under Qty 20 is now `₹86,72,834.34` (= 78,30,845 + 1,71,894 +
+   6,70,095.34), not `₹78,30,845.00`.
+3. Edit that receipt's freight down to 0 via the pencil icon — confirm the subtotal drops to
+   `₹84,00,940.34` (removes just the freight, keeps the import).
+4. Spot-check a receipt with freight/import both at 0 (or `null`, i.e. still on the old PO-line
+   amortized share) — confirm its subtotal is unchanged from before this fix.
