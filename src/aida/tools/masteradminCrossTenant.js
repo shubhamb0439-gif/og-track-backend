@@ -5,16 +5,23 @@ const { MASTERADMIN_SENTINEL_MODULE } = require('../contextBuilder');
 
 // Short-lived cache — the companies list rarely changes, and this is now
 // checked on every cross-tenant tool call (see resolveCompanySlug below),
-// not just once per session.
-let companiesCache = null;
-let companiesCacheAt = 0;
+// not just once per session. Keyed by groupId ('' for a super admin's
+// unscoped view) since a group admin must only ever resolve/see their own
+// group's companies here — this queries OGCore directly, bypassing the
+// already-scoped GET /masteradmin/companies route entirely, so it needs its
+// own scoping.
+const companiesCacheByScope = new Map(); // groupId-or-'' -> { rows, at }
 const COMPANIES_CACHE_MS = 60_000;
 
-async function getCompaniesCached() {
-  if (companiesCache && Date.now() - companiesCacheAt < COMPANIES_CACHE_MS) return companiesCache;
-  companiesCache = await coreDb('companies').select('slug', 'name');
-  companiesCacheAt = Date.now();
-  return companiesCache;
+async function getCompaniesCached(groupId) {
+  const key = groupId || '';
+  const cached = companiesCacheByScope.get(key);
+  if (cached && Date.now() - cached.at < COMPANIES_CACHE_MS) return cached.rows;
+  let query = coreDb('companies').select('slug', 'name');
+  if (groupId) query = query.where({ group_id: groupId });
+  const rows = await query;
+  companiesCacheByScope.set(key, { rows, at: Date.now() });
+  return rows;
 }
 
 function normalizeForMatch(s) {
@@ -34,8 +41,8 @@ function normalizeForMatch(s) {
  * name, both still resolve — without depending on any model perfectly
  * following the list-companies-first instruction every single turn.
  */
-async function resolveCompanySlug(rawSlug) {
-  const companies = await getCompaniesCached();
+async function resolveCompanySlug(rawSlug, groupId) {
+  const companies = await getCompaniesCached(groupId);
   if (companies.some((c) => c.slug === rawSlug)) return rawSlug;
   const normalizedInput = normalizeForMatch(rawSlug);
   const match = companies.find((c) => normalizeForMatch(c.slug) === normalizedInput || normalizeForMatch(c.name) === normalizedInput);
@@ -112,9 +119,10 @@ function wrapForCrossTenant(tool, category) {
     async handler(context, args) {
       const { companySlug, ...rest } = args || {};
       if (!companySlug) return { error: 'companySlug is required.' };
-      const resolvedSlug = await resolveCompanySlug(companySlug);
+      const groupId = context.adminRole === 'group_admin' ? context.groupId : null;
+      const resolvedSlug = await resolveCompanySlug(companySlug, groupId);
       if (!resolvedSlug) {
-        const companies = await getCompaniesCached();
+        const companies = await getCompaniesCached(groupId);
         return { error: `No company matches "${companySlug}". Valid companies: ${companies.map((c) => `${c.name} (slug: ${c.slug})`).join(', ')}` };
       }
       // Reusing the master admin's own JWT here would NOT work against a

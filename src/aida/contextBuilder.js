@@ -43,6 +43,12 @@ function buildMasterAdminContext(req) {
     companyName: null,
     userId: req.admin.adminId,
     role: 'masteradmin',
+    // A group admin's AIDA session only ever resolves/sees their own group's
+    // companies — see aida/tools/masteradminCrossTenant.js's groupId
+    // scoping. super_admin (or a token minted before groups existed) is
+    // unrestricted.
+    adminRole: req.admin.adminRole || 'super_admin',
+    groupId: req.admin.groupId || null,
     enabledModules: [MASTERADMIN_SENTINEL_MODULE],
     authHeader: req.headers.authorization,
     currentPage: ui.page || null,

@@ -5037,3 +5037,84 @@ Using the same PO/receipt from the bug report: a receipt with qty 20, unit price
    `₹84,00,940.34` (removes just the freight, keeps the import).
 4. Spot-check a receipt with freight/import both at 0 (or `null`, i.e. still on the old PO-line
    amortized share) — confirm its subtotal is unchanged from before this fix.
+
+---
+
+## 82. New tier: Groups — scoped group-admin portal between AIDA (super admin) and companies
+
+**Status: backend already built and tested.** A new tier now sits between the platform
+(AIDA, full access to every company) and individual companies: a **group** (e.g. "OGP",
+"10Q" in the architecture diagram) owns a set of companies and has its own scoped
+admin(s), who manage only their own group's companies — a smaller version of today's
+master-admin portal, minus the ability to create groups or other super admins.
+
+```
+Build a group-admin portal, reusing the existing master-admin (AIDA) interface rather
+than a new one — every API call it needs already exists and is already scoped server-
+side by the signed-in admin's role, so no new screens are needed beyond conditional
+hiding of a few super-admin-only controls.
+
+1. Login stays exactly as it is today — POST /api/masteradmin/login with email/password,
+   no group/slug involved. A group admin and a super admin log in through the SAME form;
+   the server already knows which kind of admin they are from their own account.
+
+2. The returned JWT (and the payload from POST /api/masteradmin/refresh and the SSO
+   exchange) now carries two new fields on top of what's already there:
+     - adminRole: "super_admin" | "group_admin"
+     - groupId: string | null (only set for a group_admin)
+   Decode/store these alongside the existing token fields. Treat a MISSING adminRole
+   (an old token, or a super admin) as "super_admin" — don't require it to be present.
+
+3. Branch the UI on adminRole:
+   - "super_admin": today's full master-admin portal, unchanged — sees every company,
+     plus a NEW "Groups" section (create a group, edit its branding, create a group's
+     first admin — see endpoints below).
+   - "group_admin": the SAME companies list/create/edit screens, but they'll already
+     only ever return/accept that admin's own group's companies (the backend filters
+     automatically — don't add client-side filtering, don't pass a group picker for
+     this role at all). Hide the "Groups" section's create/edit controls entirely —
+     a group admin manages companies, not groups.
+
+4. New endpoints for the "Groups" section (super_admin only — a group_admin calling
+   these beyond GET gets a 403):
+   - GET /api/masteradmin/groups — list every group (super admin) or just the caller's
+     own (group admin) — { id, name, slug, logo_url, primary_color, secondary_color,
+     accent_color, status, created_at }[]
+   - POST /api/masteradmin/groups — { name, slug, logo_url?, primary_color?,
+     secondary_color?, accent_color? } → the created group
+   - PATCH /api/masteradmin/groups/:id — edit branding/status (slug is immutable once set)
+   - POST /api/masteradmin/groups/:id/admins — { name, email, password } → creates that
+     group's admin account (role: group_admin, locked to that group — same shape as
+     today's "create another master admin" form, just scoped)
+   - GET /api/masteradmin/groups/:id/admins — list a group's admin accounts
+
+5. Company create/edit already accepts an optional group_id field (POST/PATCH
+   /api/masteradmin/companies) — for a super admin, show an optional "Group" picker
+   (populated from GET /api/masteradmin/groups) when creating/editing a company; leaving
+   it blank is fine (an ungrouped company, same as every company today, until the
+   migration backfill assigns the existing ones). For a group_admin, don't show this
+   field at all — it's forced server-side to their own group regardless of what's sent.
+
+6. A group's own branded portal entry point: GET /api/masteradmin/groups/by-slug/:slug
+   is a PUBLIC (no auth) endpoint — same shape/purpose as the existing company splash
+   lookup (GET /api/companies/by-slug/:slug) — returning { slug, name, logo,
+   primaryColor, secondaryColor, accentColor }. Use it to show a group's own branding on
+   its admin login page BEFORE sign-in (e.g. a URL like domain.com/<group-slug>/admin),
+   exactly like a tenant's own login splash already works — the actual POST
+   /api/masteradmin/login call itself still needs no slug, just email/password.
+```
+
+### How to test
+1. As a super admin, go to the new Groups section, create a group (e.g. name "OG Plus
+   Group", slug "ogp"), then create that group's first admin (its own email/password).
+2. Log out, log in as that new group admin — confirm the companies list shows only
+   that group's companies (none of another group's, and none of any ungrouped company).
+3. Try creating a company as that group admin — confirm no "Group" picker is shown, and
+   the created company ends up correctly assigned to their group (visible if a super
+   admin checks the company's group_id afterward).
+4. Confirm the group admin's portal has no visible way to create a group or another
+   super admin — those controls simply aren't there for this role.
+5. Fetch GET /api/masteradmin/groups/by-slug/ogp (no auth header) — confirm it returns
+   the group's branding fields and nothing else (no id, no status details beyond
+   active/suspended via the 403 case).
+   amortized share) — confirm its subtotal is unchanged from before this fix.

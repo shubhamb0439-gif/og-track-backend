@@ -32,6 +32,7 @@ const { requireAuth } = require('./utils/auth');
 
 const companiesRoutes = require('./routes/companies');
 const masteradminRoutes = require('./routes/masteradmin');
+const masteradminGroupsRoutes = require('./routes/masteradminGroups');
 const masteradminZohoRoutes = require('./routes/masteradminZoho');
 const masteradminAzureCostsRoutes = require('./routes/masteradminAzureCosts');
 const zohoRoutes = require('./routes/zoho');
@@ -149,6 +150,7 @@ app.get('/health', async (_req, res) => {
 // ── Platform-level (masteradmin) routes — operate on OGCore, NOT tenant-scoped ─
 app.use('/api/companies', companiesRoutes);
 app.use('/api/masteradmin', masteradminRoutes);
+app.use('/api/masteradmin/groups', masteradminGroupsRoutes);
 app.use('/api/masteradmin/zoho', masteradminZohoRoutes);
 app.use('/api/masteradmin/azure-costs', masteradminAzureCostsRoutes);
 // AIDA for master admin (domain.com/master-admin/aida) — cross-company tools only.

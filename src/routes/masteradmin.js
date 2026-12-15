@@ -64,6 +64,34 @@ function requireMasterAdmin(req, res, next) {
   } catch { res.status(401).json({ error: 'Invalid or expired token' }); }
 }
 
+// ── Middleware: requireMasterAdmin, plus only a platform-wide (not
+// group-scoped) admin — gates group creation/management and anything else
+// that must see across every group. A token minted before groups existed has
+// no adminRole at all, which is treated as super_admin (today's only kind of
+// admin) rather than locked out.
+function requireSuperAdmin(req, res, next) {
+  requireMasterAdmin(req, res, () => {
+    if ((req.admin.adminRole || 'super_admin') !== 'super_admin') {
+      return res.status(403).json({ error: 'Only a super admin can do this.' });
+    }
+    next();
+  });
+}
+
+// Builds the JWT payload for a platform_admins row — one place so login,
+// /refresh, and the SSO callback can never drift out of sync with each
+// other on what a token carries. adminRole/groupId are new (dbo.groups —
+// sql/../core/02_platform_groups.sql); a row from before that patch ran has
+// role=NULL only if the column itself doesn't exist yet on this server,
+// which `admin.role || 'super_admin'` treats as today's only kind of admin.
+function adminTokenPayload(admin) {
+  return {
+    adminId: admin.id, name: admin.name, email: admin.email, role: 'masteradmin',
+    adminRole: admin.role || 'super_admin',
+    groupId: admin.group_id || null,
+  };
+}
+
 // ── POST /api/masteradmin/login ──────────────────────────────────────────────
 router.post('/login', loginRateLimit, async (req, res) => {
   const { email, password } = req.body;
@@ -88,7 +116,7 @@ router.post('/login', loginRateLimit, async (req, res) => {
     }
     const ok = await verifyPassword(password, admin.password_hash);
     if (!ok) { log(false); return res.status(401).json({ error: 'Invalid email or password' }); }
-    const { token, refreshToken } = issueTokenPair({ adminId: admin.id, name: admin.name, email: admin.email, role: 'masteradmin' });
+    const { token, refreshToken } = issueTokenPair(adminTokenPayload(admin));
     log(true);
     res.json({ token, refreshToken, admin: { id: admin.id, name: admin.name, email: admin.email, profilePictureUrl: admin.profile_picture_url || null } });
   } catch (e) { log(false); res.status(500).json({ error: e.message }); }
@@ -130,7 +158,7 @@ router.post('/refresh', async (req, res) => {
     if (!admin || admin.status !== 'active') {
       return res.status(401).json({ error: 'This account is no longer active — please log in again.' });
     }
-    const { token, refreshToken: newRefreshToken } = issueTokenPair({ adminId: admin.id, name: admin.name, email: admin.email, role: 'masteradmin' });
+    const { token, refreshToken: newRefreshToken } = issueTokenPair(adminTokenPayload(admin));
     res.json({ token, refreshToken: newRefreshToken });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -200,7 +228,7 @@ router.get('/sso/callback', async (req, res) => {
       return failureRedirect('This account is not active.');
     }
 
-    const { token, refreshToken } = issueTokenPair({ adminId: admin.id, name: admin.name, email: admin.email, role: 'masteradmin' });
+    const { token, refreshToken } = issueTokenPair(adminTokenPayload(admin));
     recordLoginAttempt({ scope: 'masteradmin', emailTried: admin.email, ip: req.ip, success: true });
     const handoffCode = createHandoffCode({
       token, refreshToken,
@@ -257,10 +285,17 @@ router.post('/deploy-notify', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// A group admin only ever sees/touches their own group's companies — same
+// shape as a tenant's own row-level scoping, just one level up. A super
+// admin (or a token minted before groups existed) is unrestricted.
+const isGroupAdmin = (req) => (req.admin.adminRole || 'super_admin') === 'group_admin';
+
 // ── GET /api/masteradmin/companies ───────────────────────────────────────────
 router.get('/companies', requireMasterAdmin, async (req, res) => {
   try {
-    const rows = await coreDb('companies').orderBy('created_at', 'desc');
+    let query = coreDb('companies').orderBy('created_at', 'desc');
+    if (isGroupAdmin(req)) query = query.where({ group_id: req.admin.groupId });
+    const rows = await query;
     // attach latest provisioning status
     const logs = await coreDb('provisioning_log').orderBy('created_at', 'desc');
     const logMap = {};
@@ -278,13 +313,20 @@ router.get('/companies', requireMasterAdmin, async (req, res) => {
 router.post('/companies', requireMasterAdmin, async (req, res) => {
   try {
     const { name, slug, db_name, logo_url, primary_color, secondary_color,
-            accent_color, enabled_modules, admin_name, admin_email } = req.body;
+            accent_color, enabled_modules, admin_name, admin_email, group_id } = req.body;
     if (!name || !slug || !db_name) {
       return res.status(400).json({ error: 'name, slug, and db_name are required' });
     }
     if (!admin_email) {
       return res.status(400).json({ error: 'admin_email is required — this becomes the company\'s first superadmin login, since a brand-new tenant has no one to approve the first registration otherwise.' });
     }
+    // A group admin's new companies always land in their own group — group_id
+    // in the body is only honored from a super admin (who may also leave it
+    // out entirely; an ungrouped company is still valid, same as today).
+    if (isGroupAdmin(req) && group_id && group_id !== req.admin.groupId) {
+      return res.status(403).json({ error: 'You can only create companies in your own group.' });
+    }
+    const effectiveGroupId = isGroupAdmin(req) ? req.admin.groupId : (group_id || null);
     const cleanSlug = slug.toLowerCase().replace(/[^a-z0-9-]/g, '');
     const existing = await coreDb('companies').where({ slug: cleanSlug }).first();
     if (existing) return res.status(400).json({ error: `Slug "${cleanSlug}" already in use` });
@@ -297,6 +339,7 @@ router.post('/companies', requireMasterAdmin, async (req, res) => {
     // Insert OGCore record first so we have the company id for the log
     await coreDb('companies').insert({
       name, slug: cleanSlug, db_name,
+      group_id: effectiveGroupId,
       logo_url: logo_url || null,
       primary_color: primary_color || '#C0392B',
       secondary_color: secondary_color || null,
@@ -326,12 +369,17 @@ router.post('/companies', requireMasterAdmin, async (req, res) => {
 router.patch('/companies/:id', requireMasterAdmin, async (req, res) => {
   try {
     const { invalidateCompanyCache } = require('../db/tenantConnections');
+    const existing = await coreDb('companies').where({ id: req.params.id }).first();
+    // A 404 either way a group admin can't reach this company, same as it
+    // genuinely not existing — never reveal that a company in another group
+    // exists.
+    if (!existing || (isGroupAdmin(req) && existing.group_id !== req.admin.groupId)) {
+      return res.status(404).json({ error: 'Company not found' });
+    }
     const updates = { ...req.body, updated_at: new Date() };
     if (updates.enabled_modules) updates.enabled_modules = JSON.stringify(updates.enabled_modules);
     delete updates.lastProvisionStep; delete updates.lastProvisionStatus;
-
-    const existing = await coreDb('companies').where({ id: req.params.id }).first();
-    if (!existing) return res.status(404).json({ error: 'Company not found' });
+    if (isGroupAdmin(req)) delete updates.group_id; // can't move a company out of their own group
     await coreDb('companies').where({ id: req.params.id }).update(updates);
     invalidateCompanyCache(existing.slug);
 
@@ -361,7 +409,9 @@ router.patch('/companies/:id', requireMasterAdmin, async (req, res) => {
 router.post('/companies/:id/provision-modules', requireMasterAdmin, async (req, res) => {
   try {
     const company = await coreDb('companies').where({ id: req.params.id }).first();
-    if (!company) return res.status(404).json({ error: 'Company not found' });
+    if (!company || (isGroupAdmin(req) && company.group_id !== req.admin.groupId)) {
+      return res.status(404).json({ error: 'Company not found' });
+    }
     const modules = JSON.parse(company.enabled_modules || '[]');
     await provisionModulesForExistingCompany(company, modules);
     res.json({ success: true, message: 'Schema scripts re-checked — see the Log for details.' });
@@ -373,7 +423,9 @@ router.delete('/companies/:id', requireMasterAdmin, async (req, res) => {
   try {
     const { invalidateCompanyCache } = require('../db/tenantConnections');
     const existing = await coreDb('companies').where({ id: req.params.id }).first();
-    if (!existing) return res.status(404).json({ error: 'Not found' });
+    if (!existing || (isGroupAdmin(req) && existing.group_id !== req.admin.groupId)) {
+      return res.status(404).json({ error: 'Not found' });
+    }
     invalidateCompanyCache(existing.slug);
     await coreDb('provisioning_log').where({ company_id: req.params.id }).delete();
     await coreDb('companies').where({ id: req.params.id }).delete();
@@ -384,6 +436,13 @@ router.delete('/companies/:id', requireMasterAdmin, async (req, res) => {
 // ── GET /api/masteradmin/provisioning-log/:companyId ─────────────────────────
 router.get('/provisioning-log/:companyId', requireMasterAdmin, async (req, res) => {
   try {
+    if (isGroupAdmin(req)) {
+      const company = await coreDb('companies').where({ id: req.params.companyId }).first();
+      // This log can contain a seeded superadmin's temp password (see
+      // POST /companies above) — never let a group admin read another
+      // group's company's log just by knowing/guessing its id.
+      if (!company || company.group_id !== req.admin.groupId) return res.status(404).json({ error: 'Company not found' });
+    }
     const rows = await coreDb('provisioning_log')
       .where({ company_id: req.params.companyId })
       .orderBy('created_at', 'asc');
@@ -458,15 +517,18 @@ router.patch('/pending-users/:companySlug/:userId', requireMasterAdmin, async (r
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ── POST /api/masteradmin/admins — create a new platform admin ───────────────
-router.post('/admins', requireMasterAdmin, async (req, res) => {
+// ── POST /api/masteradmin/admins — create a new super admin (platform-wide,
+// same access as the one creating it). Super-admin-only: a group admin
+// creates admins scoped to their own group instead, via
+// POST /api/masteradmin/groups/:id/admins (routes/masteradminGroups.js).
+router.post('/admins', requireSuperAdmin, async (req, res) => {
   try {
     const { name, email, password } = req.body;
     if (!name || !email || !password) return res.status(400).json({ error: 'name, email, password required' });
     const existing = await coreDb('platform_admins').where({ email: email.toLowerCase() }).first();
     if (existing) return res.status(400).json({ error: 'Email already registered' });
     const password_hash = await hashPassword(password);
-    await coreDb('platform_admins').insert({ name, email: email.toLowerCase(), password_hash, status: 'active' });
+    await coreDb('platform_admins').insert({ name, email: email.toLowerCase(), password_hash, status: 'active', role: 'super_admin' });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
