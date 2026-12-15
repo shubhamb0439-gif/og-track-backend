@@ -300,6 +300,20 @@ router.patch('/:id', async (req, res) => {
     if (b.notes !== undefined) updates.notes = b.notes;
     if (b.saleDate !== undefined) updates.sale_date = b.saleDate;
     if (b.customerPoId !== undefined) updates.customer_po_id = b.customerPoId;
+    // The auto-assigned SALE-0001 etc is just a default — lets a customer
+    // put their own invoice number/reference on it instead. sale_number has
+    // a UNIQUE index (11_module_sales.sql), so check for a clash first
+    // rather than letting the DB throw a raw constraint error.
+    if (b.saleNumber !== undefined) {
+      const saleNumber = String(b.saleNumber || '').trim();
+      if (!saleNumber) return res.status(400).json({ error: 'Sale number cannot be empty' });
+      if (saleNumber.length > 50) return res.status(400).json({ error: 'Sale number must be 50 characters or fewer' });
+      if (saleNumber.toLowerCase() !== existing.sale_number.toLowerCase()) {
+        const clash = await req.db('sales').whereRaw('LOWER(sale_number) = ?', [saleNumber.toLowerCase()]).first();
+        if (clash) return res.status(400).json({ error: `Sale number "${saleNumber}" is already in use` });
+      }
+      updates.sale_number = saleNumber;
+    }
 
     // customerPoId can be reassigned here — both the PO being moved OFF of
     // and the PO being moved ONTO need their fulfilment/status recomputed,

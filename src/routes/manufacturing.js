@@ -1497,6 +1497,30 @@ router.get('/assemblies/batch/:batchId', async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
+// PATCH /api/:slug/manufacturing/assemblies/batch/:batchId — rename a batch.
+// Body: { name }. Only renames the batch's own group label (batch_name,
+// shared by every mfg_assemblies row with this batch_id) — it does NOT
+// rewrite each assembly's own `name` (e.g. "Ishida Atlas LH Model"), which
+// was only PREFIXED with the batch name once, at creation time, and is
+// independently editable per assembly via the existing PATCH /assemblies/:id.
+router.patch('/assemblies/batch/:batchId', async (req, res) => {
+  try {
+    if (!(await hasBatchColumns(req))) return res.status(503).json({ error: BATCH_COLUMNS_MISSING });
+    const name = String(req.body?.name || '').trim();
+    if (!name) return res.status(400).json({ error: 'Batch name cannot be empty' });
+    if (name.length > 200) return res.status(400).json({ error: 'Batch name must be 200 characters or fewer' });
+
+    const rows = await req.db('mfg_assemblies').where({ batch_id: req.params.batchId });
+    if (!rows.length) return res.status(404).json({ error: 'Batch not found' });
+
+    await req.db('mfg_assemblies').where({ batch_id: req.params.batchId }).update({ batch_name: name, updated_at: new Date() });
+
+    const saved = await req.db('mfg_assemblies').where({ batch_id: req.params.batchId }).orderBy('assembly_number', 'asc');
+    for (const row of saved) req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(row));
+    res.json({ batchId: req.params.batchId, batchName: name, assemblies: saved.map(mapAssembly) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // DELETE /api/:slug/manufacturing/assemblies/batch/:batchId — removes the
 // whole batch in ONE transaction using the per-assembly rules: an on-hold
 // assembly is deleted (DELETE /assemblies/:id), a built one is reversed

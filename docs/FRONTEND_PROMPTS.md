@@ -5095,26 +5095,130 @@ hiding of a few super-admin-only controls.
    migration backfill assigns the existing ones). For a group_admin, don't show this
    field at all — it's forced server-side to their own group regardless of what's sent.
 
-6. A group's own branded portal entry point: GET /api/masteradmin/groups/by-slug/:slug
-   is a PUBLIC (no auth) endpoint — same shape/purpose as the existing company splash
-   lookup (GET /api/companies/by-slug/:slug) — returning { slug, name, logo,
-   primaryColor, secondaryColor, accentColor }. Use it to show a group's own branding on
-   its admin login page BEFORE sign-in (e.g. a URL like domain.com/<group-slug>/admin),
-   exactly like a tenant's own login splash already works — the actual POST
-   /api/masteradmin/login call itself still needs no slug, just email/password.
+6. No separate pre-login branded URL — a group admin logs in through the EXACT SAME
+   master-admin login page as everyone else, no slug/group involved at login time.
+   Branding applies AFTER sign-in instead: GET /api/masteradmin/groups already returns
+   just that admin's own group when adminRole is "group_admin" (see point 4) — read its
+   logo_url/primary_color/secondary_color/accent_color from that response once logged
+   in, and apply them to the dashboard chrome (logo in the header, accent colors) if
+   the group has set any, falling back to today's default OG Track branding otherwise.
+   A super admin sees no such per-group branding override (they're not scoped to one).
+
+   (GET /api/masteradmin/groups/by-slug/:slug also exists, public/no-auth, same
+   shape/purpose as GET /api/companies/by-slug/:slug — unused by this flow since
+   there's no pre-login branded URL, but harmless to leave in place for later.)
 ```
 
 ### How to test
 1. As a super admin, go to the new Groups section, create a group (e.g. name "OG Plus
    Group", slug "ogp"), then create that group's first admin (its own email/password).
-2. Log out, log in as that new group admin — confirm the companies list shows only
-   that group's companies (none of another group's, and none of any ungrouped company).
-3. Try creating a company as that group admin — confirm no "Group" picker is shown, and
+2. Log out, log in as that new group admin via the normal master-admin login page —
+   confirm the companies list shows only that group's companies (none of another
+   group's, and none of any ungrouped company).
+3. Set the group's logo/colors (as the super admin, via the Groups section) — log in as
+   that group's admin again and confirm the dashboard now shows that branding, applied
+   right after login, not before.
+4. Try creating a company as that group admin — confirm no "Group" picker is shown, and
    the created company ends up correctly assigned to their group (visible if a super
    admin checks the company's group_id afterward).
-4. Confirm the group admin's portal has no visible way to create a group or another
+5. Confirm the group admin's portal has no visible way to create a group or another
    super admin — those controls simply aren't there for this role.
-5. Fetch GET /api/masteradmin/groups/by-slug/ogp (no auth header) — confirm it returns
-   the group's branding fields and nothing else (no id, no status details beyond
-   active/suspended via the 403 case).
-   amortized share) — confirm its subtotal is unchanged from before this fix.
+
+---
+
+## 83. BUG — Group admin's logo doesn't show after login (prompt 82 follow-up)
+
+**Status: backend already correct — this is almost certainly a frontend field-name
+mismatch, not a missing branding step.** Login and company scoping both work (confirmed
+by you) — only the logo isn't rendering once a group admin signs in.
+
+The likely cause: this repo has TWO different group endpoints with TWO different field
+shapes for the exact same logo, and prompt 82 point 6 pointed at whichever one this was
+built against — worth double-checking which shape the code actually consumed:
+
+```
+GET /api/masteradmin/groups (the one you're almost certainly calling after login, since
+point 4 of prompt 82 said to use it for the Groups section) returns RAW DB COLUMN NAMES:
+  { id, name, slug, logo_url, primary_color, secondary_color, accent_color, status, created_at }
+  — note: logo_url (snake_case), NOT logo or logoUrl.
+
+GET /api/masteradmin/groups/by-slug/:slug (the separate PUBLIC lookup, unused by this
+flow — see prompt 82) returns a DIFFERENT, camelCased shape:
+  { slug, name, logo, primaryColor, secondaryColor, accentColor }
+  — note: logo (not logo_url), and camelCase for the colors.
+
+If the branding code was written expecting `logo` or `logoUrl` but is actually reading
+the response from GET /api/masteradmin/groups, it's silently reading undefined from a
+field that doesn't exist (logo_url is really there, just under a different key) — the
+img src ends up empty/undefined, which usually renders as nothing rather than an error,
+exactly matching "no visible bug except the logo."
+
+Fix: find wherever the post-login group-branding code reads the logo (and the
+primary/secondary/accent colors) from the GET /api/masteradmin/groups response, and
+make sure it reads logo_url (not logo or logoUrl), and primary_color /
+secondary_color / accent_color (not the camelCase versions) — those only exist on the
+OTHER (by-slug) endpoint. Don't change the backend response shape — companies.js's own
+GET /api/companies endpoint and others already return raw DB columns the same way, so
+this is the established convention to match, not a bug in the API itself.
+```
+
+### How to test
+1. As a super admin, set a logo and a primary/accent color on a group (e.g. "OGP") via
+   the Groups section.
+2. Log out, log in as that group's admin.
+3. Confirm the dashboard header now actually shows that logo and those colors — not
+   blank/default branding.
+4. Open the browser's network tab on that login, inspect the GET /api/masteradmin/groups
+   response, and confirm the values the UI is now rendering came from logo_url /
+   primary_color / secondary_color / accent_color on that exact response — not from a
+   separate call to the by-slug endpoint (which this flow doesn't use at all).
+
+---
+
+## 84. Sales — edit the sale number/invoice reference; Assembly — edit a batch's name
+
+**Status: backend already built and tested.** Two small, unrelated edit affordances.
+
+```
+1. Sales page: the auto-assigned sale number (SALE-0001, SALE-0002, ...) is now
+   editable via the existing PATCH /sales/:id endpoint — send { saleNumber: "..." } in
+   the body alongside (or instead of) the existing notes/saleDate/customerPoId fields
+   it already accepts. Add an edit control (pencil icon, same pattern as other inline-
+   editable fields in this app) next to the sale number so the customer can replace it
+   with their own invoice reference.
+
+   Note: saleDate was ALREADY editable server-side before this (same PATCH endpoint,
+   { saleDate: "YYYY-MM-DD" }) — if the sales page has no UI for editing it yet, that's
+   a pure frontend gap, not a new backend capability; wire up the same pencil-icon
+   pattern for it.
+
+   Validation errors to surface from this call: empty sale number ("Sale number cannot
+   be empty"), over 50 characters, or a duplicate ("Sale number "X" is already in use" —
+   sale numbers are unique across the whole company, case-insensitively) — all come back
+   as a 400 with a plain `error` string, same as every other validation error in this app.
+
+2. Assembly batches (the collapsible "Batch: ..." group row shown when several BOMs
+   were built together in one go): add an edit control on that batch row to rename it,
+   via a NEW endpoint — PATCH /manufacturing/assemblies/batch/:batchId with
+   { name: "..." }. This renames only the batch's own group label (what's shown on the
+   "Batch: ..." row) — it does NOT change each individual assembly line's own name
+   underneath it (e.g. "Ishida Atlas LH Model"), which stays independently editable via
+   the existing per-assembly PATCH /assemblies/:id, unrelated to this.
+
+   The response is { batchId, batchName, assemblies: [...] } — update the batch row's
+   displayed name from `batchName` directly from this response (don't wait for a
+   refetch). Validation: empty name or over 200 characters both come back as a 400 with
+   a plain `error` string; a batchId that doesn't exist returns 404.
+```
+
+### How to test
+1. Open a sale, use the new edit control to change its sale number to something custom
+   (e.g. "INV-2026-001") — confirm it saves and displays the new number everywhere that
+   sale is shown (list, detail, any PDF/export that reads sale_number).
+2. Try renaming a different sale to that SAME sale number — confirm it's rejected with
+   "Sale number "INV-2026-001" is already in use", not a raw 500/duplicate-key error.
+3. Edit a sale's date via the same pencil-icon pattern — confirm it saves (this was
+   already backend-supported; just confirm the UI control itself works end to end).
+4. Open an assembly batch (the "Batch: ..." row from a multi-BOM build), rename it, and
+   confirm the new name shows immediately on that row — and that the individual
+   assembly lines underneath (e.g. "Ishida Atlas LH Model") are UNCHANGED by this.
