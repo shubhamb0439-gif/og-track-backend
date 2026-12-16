@@ -1,7 +1,113 @@
 const express = require('express');
+const crypto = require('crypto');
+const path = require('path');
+const multer = require('multer');
 const { nextCounter, formatCode } = require('../utils/counters');
+const { uploadBuffer, downloadBuffer, ensurePrivateContainer, deleteBlob } = require('../utils/blobStorage');
+const { verifyToken } = require('../utils/auth');
 
 const router = express.Router();
+
+// ── Bug attachments (dbo.bug_attachments, sql/patch_bug_attachments.sql) ──────
+// Files live in a PRIVATE blob container (no public URL) and are only served
+// through GET /:id/attachments/:attId/download to a logged-in user of this
+// company. Blob name: <company slug>/bugs/<bug id>/<random id>-<safe name>.
+const BUG_ATTACHMENTS_CONTAINER = process.env.AZURE_STORAGE_BUG_ATTACHMENTS_CONTAINER || 'bug-attachments';
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_BUG = 10;
+const ATTACHMENT_ADMIN_ROLES = new Set(['superadmin', 'manager']); // may delete anyone's attachment
+// Allowed extensions -> the content type they are served with (never the
+// client's own claim, so e.g. an HTML file can't be served as a page).
+const ATTACHMENT_TYPES = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  pdf: 'application/pdf', txt: 'text/plain', log: 'text/plain', csv: 'text/csv',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xls: 'application/vnd.ms-excel',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', doc: 'application/msword',
+  zip: 'application/zip', mp4: 'video/mp4', webm: 'video/webm',
+};
+const ALLOWED_EXTENSIONS_TEXT = 'png, jpg, jpeg, gif, webp, pdf, txt, log, csv, xlsx, xls, docx, doc, zip, mp4, webm';
+const extOf = (name) => path.extname(String(name || '')).slice(1).toLowerCase();
+// Shown inline in the browser; everything else downloads.
+const isInlineType = (ext) => ['png', 'jpg', 'jpeg', 'gif', 'webp', 'pdf'].includes(ext);
+const safeFileName = (name) => (String(name || 'file').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(-100) || 'file');
+
+const attachmentUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_ATTACHMENT_BYTES, files: MAX_ATTACHMENTS_PER_BUG },
+});
+// Runs multer for field "files" (one or more) and turns its limit errors into clear 400s.
+function parseAttachmentUpload(req, res, next) {
+  attachmentUpload.array('files', MAX_ATTACHMENTS_PER_BUG)(req, res, (err) => {
+    if (!err) return next();
+    if (err.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: `Each file must be 10 MB or smaller.`, code: 'FILE_TOO_LARGE' });
+    if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE') {
+      return res.status(400).json({ error: `Upload at most ${MAX_ATTACHMENTS_PER_BUG} files at a time, in the "files" field.`, code: 'TOO_MANY_FILES' });
+    }
+    return res.status(400).json({ error: err.message });
+  });
+}
+
+// The logged-in user (id, name, role) from the Bearer token — the same check
+// requireAuth makes, plus: the token must be for this company and the user
+// must exist here. 401 otherwise. Only the attachment endpoints require it.
+async function requireBugUser(req, res, next) {
+  try {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+    if (!token) return res.status(401).json({ error: 'Please log in to view or change bug attachments.' });
+    let payload;
+    try { payload = verifyToken(token); } catch { return res.status(401).json({ error: 'Invalid or expired token' }); }
+    if (!payload.userId || (payload.slug && payload.slug !== req.company?.slug)) return res.status(401).json({ error: 'This login is not for this company.' });
+    const user = await req.db('users').where({ id: payload.userId }).first();
+    if (!user) return res.status(401).json({ error: 'User not found for this company.' });
+    req.bugUser = { id: user.id, name: user.name, role: user.role || payload.role };
+    next();
+  } catch (e) { res.status(500).json({ error: e.message }); }
+}
+
+// dbo.bug_attachments exists on this tenant (cached once it does).
+const attachmentsTableByCompany = new Map();
+async function hasAttachmentsTable(req) {
+  const key = req.company?.slug;
+  if (attachmentsTableByCompany.get(key)) return true;
+  const exists = await req.db.schema.hasTable('bug_attachments');
+  if (exists) attachmentsTableByCompany.set(key, true);
+  return exists;
+}
+const ATTACHMENTS_TABLE_MISSING = 'Bug attachments are not set up for this company yet — run sql/patch_bug_attachments.sql on its database.';
+
+let containerReady = false;
+async function ensureAttachmentContainer() {
+  if (containerReady) return;
+  await ensurePrivateContainer(BUG_ATTACHMENTS_CONTAINER);
+  containerReady = true;
+}
+
+const mapAttachment = (req, bugId) => (a) => ({
+  id: a.id, fileName: a.file_name, contentType: a.content_type, sizeBytes: Number(a.size_bytes),
+  uploadedBy: a.uploaded_by, createdAt: a.created_at instanceof Date ? a.created_at.toISOString() : a.created_at,
+  downloadUrl: `/api/${req.company.slug}/bugs/${encodeURIComponent(bugId)}/attachments/${encodeURIComponent(a.id)}/download`,
+});
+async function attachmentsForBug(req, bugId) {
+  if (!(await hasAttachmentsTable(req))) return [];
+  const rows = await req.db('bug_attachments').where({ bug_id: bugId }).orderBy('created_at', 'asc');
+  return rows.map(mapAttachment(req, bugId));
+}
+// Map(bugId -> count) in one grouped query (empty when the table isn't there yet).
+async function attachmentCounts(req) {
+  if (!(await hasAttachmentsTable(req))) return new Map();
+  const rows = await req.db('bug_attachments').select('bug_id').count({ n: '*' }).groupBy('bug_id');
+  return new Map(rows.map((r) => [r.bug_id, Number(r.n)]));
+}
+
+// Appends one entry to the bug's audit_trail JSON (re-read inside the
+// caller's transaction, so nobody else's entry is overwritten).
+async function appendAudit(db, bug, who, action) {
+  const current = await db('bugs').where({ id: bug.id }).first();
+  const trail = JSON.parse((current || bug).audit_trail || '[]');
+  trail.push({ who, action, when: new Date().toISOString(), note: '' });
+  await db('bugs').where({ id: bug.id }).update({ audit_trail: JSON.stringify(trail), updated_at: new Date() });
+}
 
 const CLOSED_STATUSES = new Set(['Resolved', 'Fixed', 'Closed', "Won't Fix", 'Wont Fix', 'Not a Bug', 'Expected Behavior', 'NAB']);
 const ALLOWED_FOUND_BY = new Set(['Automation', 'Manual']);
@@ -43,7 +149,19 @@ router.get('/', async (req, res) => {
     let q = req.db('bugs').orderBy('created_at', 'desc');
     if (req.query.projectId) q = q.where('project_id', req.query.projectId);
     const rows = await q;
-    res.json(rows.map(rowToBug));
+    const counts = await attachmentCounts(req); // one grouped query for the whole list
+    res.json(rows.map((r) => ({ ...rowToBug(r), attachmentCount: counts.get(r.id) || 0 })));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// GET /api/:slug/bugs/:id — one bug with its attachment list (file contents
+// still need a login, via the download endpoint).
+router.get('/:id', async (req, res) => {
+  try {
+    const row = await req.db('bugs').where({ id: req.params.id }).first();
+    if (!row) return res.status(404).json({ error: 'Bug not found' });
+    const attachments = await attachmentsForBug(req, row.id);
+    res.json({ ...rowToBug(row), attachments, attachmentCount: attachments.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -163,7 +281,8 @@ router.patch('/:id', async (req, res) => {
       emit({ ...base, to: 'manager', icon: '📝', msg: `${pname}Further change on "${bug.title}"` });
     }
     req.io.to(req.company.slug).emit('bug:updated', bug);
-    res.json(bug);
+    const attachments = await attachmentsForBug(req, id);
+    res.json({ ...bug, attachments, attachmentCount: attachments.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -175,7 +294,17 @@ router.delete('/:id', async (req, res) => {
     if (!existing) return res.status(404).json({ error: 'Not found' });
     const silentDelete = req.query.silent === 'true';
 
-    await req.db('bugs').where({ id }).delete();
+    // Its attachments go too: rows with the bug (one transaction), then the
+    // files themselves (best effort — a leftover file is only logged).
+    const attachments = (await hasAttachmentsTable(req)) ? await req.db('bug_attachments').where({ bug_id: id }) : [];
+    await req.db.transaction(async (trx) => {
+      if (attachments.length) await trx('bug_attachments').where({ bug_id: id }).delete();
+      await trx('bugs').where({ id }).delete();
+    });
+    for (const a of attachments) {
+      try { await deleteBlob(a.blob_name, BUG_ATTACHMENTS_CONTAINER); }
+      catch (e) { console.error(`[bugs] could not delete attachment file ${a.blob_name} of deleted bug ${id}: ${e.message}`); }
+    }
     req.io.to(req.company.slug).emit('bug:deleted', { id });
 
     if (!silentDelete) {
@@ -186,6 +315,133 @@ router.delete('/:id', async (req, res) => {
       }
     }
     res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── Attachment endpoints (all need a login for this company) ──────────────────
+
+// Loads the bug for an attachment endpoint, or answers 404/503 itself.
+async function loadBugForAttachments(req, res) {
+  if (!(await hasAttachmentsTable(req))) { res.status(503).json({ error: ATTACHMENTS_TABLE_MISSING }); return null; }
+  const bug = await req.db('bugs').where({ id: req.params.id }).first();
+  if (!bug) { res.status(404).json({ error: 'Bug not found' }); return null; }
+  return bug;
+}
+
+// POST /api/:slug/bugs/:id/attachments — multipart/form-data, field "files"
+// (one or more). Max 10 MB per file, 10 files per bug in total.
+router.post('/:id/attachments', requireBugUser, parseAttachmentUpload, async (req, res) => {
+  try {
+    const bug = await loadBugForAttachments(req, res);
+    if (!bug) return;
+    const files = req.files || [];
+    if (!files.length) return res.status(400).json({ error: 'Choose at least one file to attach (form field "files").', code: 'NO_FILES' });
+    const bad = files.filter((f) => !ATTACHMENT_TYPES[extOf(f.originalname)]);
+    if (bad.length) {
+      return res.status(400).json({
+        error: `${bad.map((f) => f.originalname).join(', ')}: this file type isn't allowed. Allowed: ${ALLOWED_EXTENSIONS_TEXT}.`,
+        code: 'FILE_TYPE_NOT_ALLOWED',
+      });
+    }
+    const empty = files.filter((f) => !f.size);
+    if (empty.length) return res.status(400).json({ error: `${empty.map((f) => f.originalname).join(', ')} is empty.`, code: 'EMPTY_FILE' });
+    const existing = Number((await req.db('bug_attachments').where({ bug_id: bug.id }).count({ n: '*' }).first())?.n || 0);
+    if (existing + files.length > MAX_ATTACHMENTS_PER_BUG) {
+      return res.status(400).json({
+        error: `A bug can have at most ${MAX_ATTACHMENTS_PER_BUG} attachments — it has ${existing}, so you can add ${Math.max(0, MAX_ATTACHMENTS_PER_BUG - existing)} more.`,
+        code: 'TOO_MANY_FILES',
+      });
+    }
+
+    // Upload the files, then record them; if anything fails, remove what was uploaded.
+    await ensureAttachmentContainer();
+    const uploaded = [];
+    try {
+      for (const f of files) {
+        const ext = extOf(f.originalname);
+        const id = 'batt_' + Date.now() + crypto.randomBytes(4).toString('hex');
+        const blobName = `${req.company.slug}/bugs/${bug.id}/${crypto.randomBytes(8).toString('hex')}-${safeFileName(f.originalname)}`;
+        await uploadBuffer(f.buffer, blobName, ATTACHMENT_TYPES[ext], BUG_ATTACHMENTS_CONTAINER);
+        uploaded.push({
+          id, bug_id: bug.id, file_name: String(f.originalname).slice(0, 300), content_type: ATTACHMENT_TYPES[ext],
+          size_bytes: f.size, blob_name: blobName, uploaded_by: req.bugUser.name,
+        });
+      }
+      await req.db.transaction(async (trx) => {
+        for (const row of uploaded) await trx('bug_attachments').insert(row);
+        const names = uploaded.map((u) => u.file_name);
+        await appendAudit(trx, bug, req.bugUser.name, `Attached ${names.join(', ')}`);
+      });
+    } catch (e) {
+      for (const u of uploaded) await deleteBlob(u.blob_name, BUG_ATTACHMENTS_CONTAINER).catch(() => {});
+      throw e;
+    }
+
+    console.info(`[bugs] ${req.bugUser.name} (${req.bugUser.id}) attached ${uploaded.length} file(s) to ${bug.id} company=${req.company.slug}`);
+    const saved = rowToBug(await req.db('bugs').where({ id: bug.id }).first());
+    const attachments = await attachmentsForBug(req, bug.id);
+    req.io.to(req.company.slug).emit('bug:updated', { ...saved, attachments, attachmentCount: attachments.length });
+    res.json({ added: attachments.filter((a) => uploaded.some((u) => u.id === a.id)), attachments, attachmentCount: attachments.length });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// GET /api/:slug/bugs/:id/attachments
+router.get('/:id/attachments', requireBugUser, async (req, res) => {
+  try {
+    const bug = await loadBugForAttachments(req, res);
+    if (!bug) return;
+    res.json(await attachmentsForBug(req, bug.id));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// GET /api/:slug/bugs/:id/attachments/:attId/download — streams the file:
+// inline for images/PDF, as a download for everything else.
+router.get('/:id/attachments/:attId/download', requireBugUser, async (req, res) => {
+  try {
+    const bug = await loadBugForAttachments(req, res);
+    if (!bug) return;
+    const att = await req.db('bug_attachments').where({ id: req.params.attId, bug_id: bug.id }).first();
+    if (!att) return res.status(404).json({ error: 'Attachment not found' });
+    const buffer = await downloadBuffer(att.blob_name, BUG_ATTACHMENTS_CONTAINER);
+    if (!buffer) return res.status(404).json({ error: 'The file for this attachment is missing.' });
+    const ext = extOf(att.file_name);
+    const type = ATTACHMENT_TYPES[ext] || 'application/octet-stream';
+    const asciiName = safeFileName(att.file_name);
+    res.set({
+      'Content-Type': type,
+      'Content-Length': buffer.length,
+      'Content-Disposition': `${isInlineType(ext) ? 'inline' : 'attachment'}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(att.file_name)}`,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, no-store',
+    });
+    res.send(buffer);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// DELETE /api/:slug/bugs/:id/attachments/:attId — the uploader, or a
+// superadmin/manager.
+router.delete('/:id/attachments/:attId', requireBugUser, async (req, res) => {
+  try {
+    const bug = await loadBugForAttachments(req, res);
+    if (!bug) return;
+    const att = await req.db('bug_attachments').where({ id: req.params.attId, bug_id: bug.id }).first();
+    if (!att) return res.status(404).json({ error: 'Attachment not found' });
+    const isUploader = String(att.uploaded_by || '').trim().toLowerCase() === String(req.bugUser.name || '').trim().toLowerCase();
+    if (!isUploader && !ATTACHMENT_ADMIN_ROLES.has(req.bugUser.role)) {
+      return res.status(403).json({ error: 'Only the person who attached this file, or an admin, can remove it.' });
+    }
+    await req.db.transaction(async (trx) => {
+      await trx('bug_attachments').where({ id: att.id }).delete();
+      await appendAudit(trx, bug, req.bugUser.name, `Removed attachment ${att.file_name}`);
+    });
+    try { await deleteBlob(att.blob_name, BUG_ATTACHMENTS_CONTAINER); }
+    catch (e) { console.error(`[bugs] could not delete attachment file ${att.blob_name}: ${e.message}`); }
+
+    console.info(`[bugs] ${req.bugUser.name} (${req.bugUser.id}) removed attachment ${att.file_name} from ${bug.id} company=${req.company.slug}`);
+    const saved = rowToBug(await req.db('bugs').where({ id: bug.id }).first());
+    const attachments = await attachmentsForBug(req, bug.id);
+    req.io.to(req.company.slug).emit('bug:updated', { ...saved, attachments, attachmentCount: attachments.length });
+    res.json({ removed: att.id, attachments, attachmentCount: attachments.length });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

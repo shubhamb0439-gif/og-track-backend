@@ -56,4 +56,11 @@ async function downloadBuffer(blobName, containerName) {
   return blockBlobClient.downloadToBuffer();
 }
 
-module.exports = { uploadBuffer, downloadBuffer, ensurePrivateContainer, logoContainerName };
+/** Deletes a blob if it exists; returns true when something was deleted. */
+async function deleteBlob(blobName, containerName) {
+  const containerClient = getBlobServiceClient().getContainerClient(containerName);
+  const result = await containerClient.getBlockBlobClient(blobName).deleteIfExists();
+  return !!result.succeeded;
+}
+
+module.exports = { uploadBuffer, downloadBuffer, ensurePrivateContainer, deleteBlob, logoContainerName };
