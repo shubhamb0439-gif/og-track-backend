@@ -15,7 +15,9 @@ const router = express.Router();
 const BUG_ATTACHMENTS_CONTAINER = process.env.AZURE_STORAGE_BUG_ATTACHMENTS_CONTAINER || 'bug-attachments';
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_BUG = 10;
-const ATTACHMENT_ADMIN_ROLES = new Set(['superadmin', 'manager']); // may delete anyone's attachment
+const ATTACHMENT_ADMIN_ROLES = new Set(['masteradmin', 'superadmin', 'manager']); // may view/upload/delete any attachment
+// Built-in roles whose sidebar has "All Bugs" (every bug), as in the frontend's role menus.
+const ALL_BUGS_ROLES = new Set(['masteradmin', 'superadmin', 'manager', 'tester']);
 // Allowed extensions -> the content type they are served with (never the
 // client's own claim, so e.g. an HTML file can't be served as a page).
 const ATTACHMENT_TYPES = {
@@ -75,6 +77,62 @@ async function hasAttachmentsTable(req) {
   return exists;
 }
 const ATTACHMENTS_TABLE_MISSING = 'Bug attachments are not set up for this company yet — run sql/patch_bug_attachments.sql on its database.';
+
+// ── Who may do what with a bug's attachments ─────────────────────────────────
+// The same rule the app uses to show a bug (frontend role menus + viewBug):
+//   view/download — roles that see "All Bugs" (superadmin, masteradmin, manager,
+//                   tester, or a custom role with the "bugs" permission), the
+//                   bug's reporter or assignee, or one of the bug's project's
+//                   developers / testers / managers (projects.extra_json, by name);
+//   upload        — the reporter, the assignee, or an admin;
+//   delete        — the uploader or an admin (checked in the DELETE route).
+// People are stored by NAME on bugs and projects, so names are compared
+// trimmed and ignoring case.
+const sameName = (a, b) => !!a && !!b && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+async function bugAccessFor(req, bug) {
+  const user = req.bugUser;
+  const isAdmin = ATTACHMENT_ADMIN_ROLES.has(user.role);
+  const isReporter = sameName(bug.reporter, user.name);
+  const isAssignee = sameName(bug.assignee, user.name);
+  let canView = isAdmin || isReporter || isAssignee || ALL_BUGS_ROLES.has(user.role);
+  if (!canView && bug.project_id) {
+    const project = await req.db('projects').where({ id: bug.project_id }).first();
+    let extra = {};
+    try { extra = project && project.extra_json ? JSON.parse(project.extra_json) : {}; } catch { extra = {}; }
+    const members = ['developers', 'testers', 'managers'].flatMap((k) => (Array.isArray(extra[k]) ? extra[k] : []));
+    canView = members.some((n) => sameName(n, user.name));
+  }
+  if (!canView && user.role) {
+    // A custom role (users.role holds its name) that has the "All Bugs" permission.
+    const custom = await req.db('custom_roles').where({ name: user.role }).first().catch(() => null);
+    let perms = [];
+    try { perms = custom ? JSON.parse(custom.permissions || '[]') : []; } catch { perms = []; }
+    canView = Array.isArray(perms) && perms.includes('bugs');
+  }
+  return { isAdmin, isReporter, isAssignee, canView, canUpload: isAdmin || isReporter || isAssignee };
+}
+const ACCESS_DENIED = {
+  view: "You don't have access to this bug's attachments — only its reporter, its assignee, the project's members and admins can open them.",
+  upload: 'Only the bug\'s reporter, its assignee or an admin can add attachments.',
+};
+// Loads the bug (404 / 503 handled) and checks `need` ('view' | 'upload')
+// for the logged-in user — before any upload is read. 403 when not allowed.
+function bugAttachmentAccess(need) {
+  return async (req, res, next) => {
+    try {
+      if (!(await hasAttachmentsTable(req))) return res.status(503).json({ error: ATTACHMENTS_TABLE_MISSING });
+      const bug = await req.db('bugs').where({ id: req.params.id }).first();
+      if (!bug) return res.status(404).json({ error: 'Bug not found' });
+      const access = await bugAccessFor(req, bug);
+      if (!access[need === 'upload' ? 'canUpload' : 'canView']) {
+        return res.status(403).json({ error: ACCESS_DENIED[need], code: 'ATTACHMENT_ACCESS_DENIED' });
+      }
+      req.bugRow = bug;
+      req.bugAccess = access;
+      next();
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  };
+}
 
 let containerReady = false;
 async function ensureAttachmentContainer() {
@@ -223,8 +281,9 @@ router.post('/', async (req, res) => {
       req.io.to(req.company.slug).emit('notification', { to: 'developer', ...notif });
       req.io.to(req.company.slug).emit('notification', { to: 'manager', ...notif, icon: '📋' });
     }
-    req.io.to(req.company.slug).emit('bug:created', saved);
-    res.json(saved);
+    const created = { ...saved, attachments: [], attachmentCount: 0 }; // files are added right after, via /attachments
+    req.io.to(req.company.slug).emit('bug:created', created);
+    res.json(created);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -280,9 +339,14 @@ router.patch('/:id', async (req, res) => {
       emit({ ...base, to: 'tester', icon: '📝', msg: `${pname}Dev noted a change on ${id}: "${fc}"` });
       emit({ ...base, to: 'manager', icon: '📝', msg: `${pname}Further change on "${bug.title}"` });
     }
-    req.io.to(req.company.slug).emit('bug:updated', bug);
+    // The broadcast must carry the attachments too: the frontend replaces its
+    // copy of the bug with this event, so without them every status change
+    // (e.g. the assigned developer's "Start working" / "Resolve") wiped the
+    // bug's attachment count from everyone's list.
     const attachments = await attachmentsForBug(req, id);
-    res.json({ ...bug, attachments, attachmentCount: attachments.length });
+    const full = { ...bug, attachments, attachmentCount: attachments.length };
+    req.io.to(req.company.slug).emit('bug:updated', full);
+    res.json(full);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -320,20 +384,12 @@ router.delete('/:id', async (req, res) => {
 
 // ── Attachment endpoints (all need a login for this company) ──────────────────
 
-// Loads the bug for an attachment endpoint, or answers 404/503 itself.
-async function loadBugForAttachments(req, res) {
-  if (!(await hasAttachmentsTable(req))) { res.status(503).json({ error: ATTACHMENTS_TABLE_MISSING }); return null; }
-  const bug = await req.db('bugs').where({ id: req.params.id }).first();
-  if (!bug) { res.status(404).json({ error: 'Bug not found' }); return null; }
-  return bug;
-}
-
 // POST /api/:slug/bugs/:id/attachments — multipart/form-data, field "files"
 // (one or more). Max 10 MB per file, 10 files per bug in total.
-router.post('/:id/attachments', requireBugUser, parseAttachmentUpload, async (req, res) => {
+// Who: the reporter, the assignee or an admin (checked before the files are read).
+router.post('/:id/attachments', requireBugUser, bugAttachmentAccess('upload'), parseAttachmentUpload, async (req, res) => {
   try {
-    const bug = await loadBugForAttachments(req, res);
-    if (!bug) return;
+    const bug = req.bugRow;
     const files = req.files || [];
     if (!files.length) return res.status(400).json({ error: 'Choose at least one file to attach (form field "files").', code: 'NO_FILES' });
     const bad = files.filter((f) => !ATTACHMENT_TYPES[extOf(f.originalname)]);
@@ -386,20 +442,20 @@ router.post('/:id/attachments', requireBugUser, parseAttachmentUpload, async (re
 });
 
 // GET /api/:slug/bugs/:id/attachments
-router.get('/:id/attachments', requireBugUser, async (req, res) => {
+// Who: anyone who can see the bug (see bugAccessFor).
+router.get('/:id/attachments', requireBugUser, bugAttachmentAccess('view'), async (req, res) => {
   try {
-    const bug = await loadBugForAttachments(req, res);
-    if (!bug) return;
+    const bug = req.bugRow;
     res.json(await attachmentsForBug(req, bug.id));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // GET /api/:slug/bugs/:id/attachments/:attId/download — streams the file:
 // inline for images/PDF, as a download for everything else.
-router.get('/:id/attachments/:attId/download', requireBugUser, async (req, res) => {
+// Who: anyone who can see the bug (see bugAccessFor).
+router.get('/:id/attachments/:attId/download', requireBugUser, bugAttachmentAccess('view'), async (req, res) => {
   try {
-    const bug = await loadBugForAttachments(req, res);
-    if (!bug) return;
+    const bug = req.bugRow;
     const att = await req.db('bug_attachments').where({ id: req.params.attId, bug_id: bug.id }).first();
     if (!att) return res.status(404).json({ error: 'Attachment not found' });
     const buffer = await downloadBuffer(att.blob_name, BUG_ATTACHMENTS_CONTAINER);
@@ -420,14 +476,13 @@ router.get('/:id/attachments/:attId/download', requireBugUser, async (req, res) 
 
 // DELETE /api/:slug/bugs/:id/attachments/:attId — the uploader, or a
 // superadmin/manager.
-router.delete('/:id/attachments/:attId', requireBugUser, async (req, res) => {
+router.delete('/:id/attachments/:attId', requireBugUser, bugAttachmentAccess('view'), async (req, res) => {
   try {
-    const bug = await loadBugForAttachments(req, res);
-    if (!bug) return;
+    const bug = req.bugRow;
     const att = await req.db('bug_attachments').where({ id: req.params.attId, bug_id: bug.id }).first();
     if (!att) return res.status(404).json({ error: 'Attachment not found' });
     const isUploader = String(att.uploaded_by || '').trim().toLowerCase() === String(req.bugUser.name || '').trim().toLowerCase();
-    if (!isUploader && !ATTACHMENT_ADMIN_ROLES.has(req.bugUser.role)) {
+    if (!isUploader && !req.bugAccess.isAdmin) {
       return res.status(403).json({ error: 'Only the person who attached this file, or an admin, can remove it.' });
     }
     await req.db.transaction(async (trx) => {
