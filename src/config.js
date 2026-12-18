@@ -852,10 +852,16 @@ module.exports = {
   ogplusDrugsApi: {
     apiKey: process.env.OGPLUS_DRUGS_API_KEY || null,
     // Base URL for building each drug's public page link in GET /list's
-    // `url` field (e.g. "https://drugassist.us" + "/" + row's slug). Not
-    // hardcoded since this is OG Plus's own public marketing site, not
-    // something this backend owns — confirm/override via env var if it
-    // ever changes.
+    // `url` field (e.g. "https://drugassist.us" + "/medications/" + row's
+    // slug). Not hardcoded since this is OG Plus's own public marketing
+    // site, not something this backend owns — confirm/override via env var
+    // if it ever changes. The "/medications/" segment is appended in code
+    // (src/routes/drugs.js), not stored here, since that's superapp-backend
+    // route structure, not part of the site's base origin.
     publicSiteBaseUrl: process.env.OGPLUS_DRUGS_PUBLIC_SITE_BASE_URL || 'https://drugassist.us',
+    // Shared secret for the server-to-server GET /ads/resolve call made by
+    // superapp-backend (not browser-facing, so no need for a per-partner
+    // key scheme here — just one shared secret between the two backends).
+    adsInternalKey: process.env.OGPLUS_ADS_INTERNAL_KEY || null,
   },
 };

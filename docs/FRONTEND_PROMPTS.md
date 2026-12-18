@@ -5222,3 +5222,90 @@ this is the established convention to match, not a bug in the API itself.
 4. Open an assembly batch (the "Batch: ..." row from a multi-BOM build), rename it, and
    confirm the new name shows immediately on that row — and that the individual
    assembly lines underneath (e.g. "Ishida Atlas LH Model") are UNCHANGED by this.
+
+## 85. OG Plus — Drug Assist: Partner API Keys screen + Ad Campaigns screen
+
+**Status: backend already built and tested (company `ogplus` only — these endpoints
+404 for every other company, same as the existing drug-lookup API).** Two new,
+independent admin screens — not linked to each other in the UI beyond both living
+under an "OG Plus / Drug Assist" section. All routes below require the normal logged-in
+request (`Authorization: Bearer <token>`), same as any other screen in this app.
+
+```
+1. Partner API Keys screen — manages who can call the public drug-lookup API
+   (the Chrome extension and the one-line widget script embedded on partner sites
+   like GoodRx).
+
+   GET    /api/ogplus/drugs/api-keys            — list all keys
+   POST   /api/ogplus/drugs/api-keys             — { label, refSlug? } creates one
+   PATCH  /api/ogplus/drugs/api-keys/:id         — { label?, refSlug?, enabled? }
+
+   A created/listed row looks like:
+   { id, label, refSlug, apiKey, enabled, createdAt,
+     scriptSnippet: '<script src="https://drugassist.us/drugassist-widget.js"
+                      data-key="da_...xyz" async></script>' }
+
+   UI: a simple table (label, ref slug, enabled toggle, created date) + "New key"
+   button (asks for a label and an optional ref slug). On each row, show the
+   `scriptSnippet` in a read-only box with a copy button — that's the literal
+   `<script>` tag the partner pastes onto their site. No delete endpoint exists
+   (yet) — only enable/disable via the toggle.
+
+   `refSlug` is optional, lowercase letters/numbers/hyphens only (e.g. "goodrx") —
+   explain in the form that it's what tags this partner's traffic for the ad
+   module below (screen 2); leaving it blank just means this key's clicks won't be
+   attributed to any partner for ad purposes, which is fine for e.g. the internal
+   Chrome extension's own key.
+
+   Validation errors: empty label, or a refSlug with invalid characters — both come
+   back as a plain 400 `{ error: "..." }`.
+
+   Note: revoking a key (toggling `enabled` off) can take up to ~60 seconds to
+   actually stop that key from working, due to a short server-side cache — not
+   instant. Worth a small note in the UI ("may take up to a minute to take effect")
+   rather than implying it's immediate.
+
+2. Ad Campaigns screen — manages the cobrand banner shown on the Drug Assist site's
+   drug and diagnosis pages (a separate product, served by a different backend —
+   this screen only configures WHAT shows; the other backend renders it). Completely
+   independent of screen 1's partner list — not linked by any dropdown or foreign
+   key, just a free-text `refSlug` field you type the same value into on both
+   screens if you want a given partner's key to trigger their own ad.
+
+   GET    /api/ogplus/drugs/ad-campaigns          — list all campaigns
+   POST   /api/ogplus/drugs/ad-campaigns           — create one
+   PATCH  /api/ogplus/drugs/ad-campaigns/:id       — edit one
+   DELETE /api/ogplus/drugs/ad-campaigns/:id       — remove one
+
+   Body/response fields: { refSlug?, companyName, imageUrl, linkUrl, kickerText?,
+   titleText?, pageScope ("drug" | "diagnosis" | "both", default "both"), weight
+   (positive number, default 1), enabled }.
+
+   How it's used (for context, not something the UI needs to compute): a campaign
+   with refSlug left BLANK is a "house" ad — one is picked at random (weighted by
+   `weight`) to show by default. A campaign with a refSlug set only shows to a
+   visitor who arrived via that specific partner's widget link, and when it does,
+   it replaces the default on BOTH the top and bottom banner slots and the
+   right-rail ad is hidden for that visitor.
+
+   UI: a table (company, ref slug or "House ad", page scope, weight, enabled) +
+   create/edit form with an image URL field (show a live preview of the image),
+   link URL, company name, optional kicker/title text, page scope dropdown, weight
+   number input, enabled toggle. Validation: empty companyName/imageUrl/linkUrl, an
+   invalid refSlug, an invalid pageScope, or a non-positive weight all come back as
+   a plain 400 `{ error: "..." }`; PATCH/DELETE on an unknown id returns 404.
+```
+
+### How to test
+1. Create a new API key with label "Test Partner" and refSlug "testpartner" — confirm
+   the response includes a ready `scriptSnippet` with that key baked in, and copying it
+   works.
+2. Toggle that key's `enabled` off, then on — confirm the table reflects it immediately
+   (the ~60s propagation delay only affects the live API, not this screen's own display).
+3. Create a house ad campaign (no refSlug) with a real image URL, companyName, and
+   linkUrl, pageScope "both" — confirm it saves and the image preview renders.
+4. Create a second campaign with refSlug "testpartner" and pageScope "drug" — confirm
+   both campaigns list correctly, and that editing/deleting one doesn't affect the other.
+5. Try creating a campaign with an empty companyName or a refSlug containing spaces or
+   uppercase letters — confirm both are rejected with a plain error message, not a raw
+   500.
