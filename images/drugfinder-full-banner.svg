@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1648" height="90" viewBox="0 0 1648 90">
+  <rect width="1648" height="90" fill="#0F62FE"/>
+  <circle cx="58" cy="45" r="24" fill="#ffffff"/>
+  <text x="58" y="53" font-family="Arial, sans-serif" font-size="20" font-weight="800" fill="#0F62FE" text-anchor="middle">Dx</text>
+  <text x="104" y="40" font-family="Arial, sans-serif" font-size="20" font-weight="800" fill="#ffffff">DrugFinder</text>
+  <text x="104" y="62" font-family="Arial, sans-serif" font-size="14" fill="#DCE8FF">Free prescription coupons — save up to 80% at any pharmacy</text>
+  <rect x="1480" y="29" width="120" height="32" rx="16" fill="#ffffff"/>
+  <text x="1540" y="50" font-family="Arial, sans-serif" font-size="13" font-weight="700" fill="#0F62FE" text-anchor="middle">Get Coupon</text>
+</svg>

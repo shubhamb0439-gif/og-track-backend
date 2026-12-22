@@ -1,9 +1,25 @@
 const express = require('express');
 const crypto = require('crypto');
 const cors = require('cors');
+const multer = require('multer');
 const config = require('../config');
 const { requireAuth } = require('../utils/auth');
+const { uploadBuffer } = require('../utils/blobStorage');
 const router = express.Router();
+
+// Same memoryStorage + size/type limits as the company-logo upload in
+// masteradmin.js — small images only, buffered in RAM then streamed to the
+// same public "branding-logos" blob container (no new Azure resource needed).
+const campaignImageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter(_req, file, cb) {
+    if (!/^image\/(png|jpeg|webp|svg\+xml)$/.test(file.mimetype)) {
+      return cb(new Error('Image must be PNG, JPEG, WEBP, or SVG'));
+    }
+    cb(null, true);
+  },
+});
 
 // Same slugify superapp-backend uses to build its /medications/:slug and
 // /diagnosis/:slug routes (contentController.js, contentPageRouter.js,
@@ -25,20 +41,17 @@ function slugify(text) {
 
 // ── OG Plus drug-lookup API ──────────────────────────────────────────────────
 // Backs a Chrome extension: it scans whatever page the person is viewing for
-// a drug name and calls this to ask "does OG Plus have a patient assistance
-// plan for this?" so it can pop up a toolbar. Public (no login — the caller
-// is an anonymous browser extension), gated by a shared API key, and scoped
-// to exactly one tenant's `drugs` table (OG Plus Services, slug 'ogplus') —
-// mounted the same generic `/api/:slug/drugs` way as every other tenant
-// router (see server.js), but hard-guarded below to the one slug this table
-// actually exists in, so it 404s cleanly for any other company rather than
-// erroring on a missing table.
+// a drug name and calls this to ask "does this company have a patient
+// assistance plan for this?" so it can pop up a toolbar. Public (no login —
+// the caller is an anonymous browser extension), gated by a shared API key,
+// and mounted the same generic `/api/:slug/drugs` way as every other tenant
+// router — gated behind requireModule('drug_assist') in server.js, same as
+// any other module.
 
 // In-memory cache of active drug names, refreshed on a short TTL — the table
 // is small (hundreds of rows) and barely changes, so one query every few
 // minutes comfortably serves a page-scan workload that can fire many lookups
-// in a burst. Keyed per req.db since knex instances are per-tenant-db, even
-// though in practice only 'ogplus' ever reaches this.
+// in a burst. Keyed per req.db since knex instances are per-tenant-db.
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const cacheByDb = new WeakMap();
 
@@ -155,15 +168,7 @@ async function requireListApiKey(req, res, next) {
   return res.status(401).json({ error: 'Invalid or missing API key.' });
 }
 
-// This table only exists in the 'ogplus' tenant DB — guard against any other
-// slug reaching here instead of letting it fall through to a confusing
-// "table 'drugs' doesn't exist" SQL error.
-router.use((req, res, next) => {
-  if (req.company.slug !== 'ogplus') return res.status(404).json({ error: 'Not found' });
-  next();
-});
-
-// GET /api/ogplus/drugs/lookup?name=Lipitor
+// GET /api/:slug/drugs/lookup?name=Lipitor
 router.get('/lookup', requireDrugsApiKey, async (req, res) => {
   const name = (req.query.name || '').toString();
   if (!name.trim()) return res.status(400).json({ error: 'name is required' });
@@ -176,7 +181,7 @@ router.get('/lookup', requireDrugsApiKey, async (req, res) => {
   }
 });
 
-// GET /api/ogplus/drugs/list
+// GET /api/:slug/drugs/list
 // Full active-drug list in one response, for the extension AND the
 // drugassist-widget.js snippet (embedded on partner websites) to cache
 // locally and match page text against client-side — no per-word/per-page-
@@ -199,9 +204,17 @@ const drugListCors = cors({
   allowedHeaders: ['x-api-key', 'Content-Type'],
   maxAge: 86400,
 });
-router.options('/list', drugListCors);
+// helmet() in server.js sets Cross-Origin-Resource-Policy: same-origin on
+// every response by default — enforced by the BROWSER independently of CORS,
+// so even with Access-Control-Allow-Origin: * above, a partner site's fetch()
+// of this response would be silently blocked without this override.
+function allowCrossOriginRead(_req, res, next) {
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  next();
+}
+router.options('/list', drugListCors, allowCrossOriginRead);
 
-router.get('/list', drugListCors, requireListApiKey, async (req, res) => {
+router.get('/list', drugListCors, allowCrossOriginRead, requireListApiKey, async (req, res) => {
   try {
     const allDrugs = await getActiveDrugs(req.db);
     const baseUrl = config.ogplusDrugsApi.publicSiteBaseUrl;
@@ -234,7 +247,7 @@ router.get('/list', drugListCors, requireListApiKey, async (req, res) => {
   }
 });
 
-// GET /api/ogplus/drugs/lookup-batch?names=Lipitor,Crestor,Entresto
+// GET /api/:slug/drugs/lookup-batch?names=Lipitor,Crestor,Entresto
 // Same match as /lookup, for a page scan that found several candidate names
 // at once — avoids one round trip per candidate.
 router.get('/lookup-batch', requireDrugsApiKey, async (req, res) => {
@@ -269,7 +282,7 @@ function mapApiKeyRow(r) {
     createdAt: dTime(r.created_at),
     // Ready-to-paste embed snippet for this key, so the UI doesn't have to
     // hardcode the widget host/path itself.
-    scriptSnippet: `<script src="${config.ogplusDrugsApi.publicSiteBaseUrl.replace(/\/$/, '')}/drugassist-widget.js" data-key="${r.api_key}" async></script>`,
+    scriptSnippet: `<script src="${config.ogplusDrugsApi.widgetBaseUrl.replace(/\/$/, '')}/widget/drugassist-widget.js" data-key="${r.api_key}" async></script>`,
   };
 }
 
@@ -415,6 +428,21 @@ function validateAdCampaignBody(b, { partial } = {}) {
   if (b.enabled !== undefined) upd.enabled = !!b.enabled;
   return { upd };
 }
+
+// POST /api/:slug/drugs/ad-campaigns/upload-image — used by the New/Edit
+// Campaign form's upload button. Returns a URL to put straight into the
+// imageUrl field; doesn't touch drugs_ad_campaigns itself.
+router.post('/ad-campaigns/upload-image', requireAuth, campaignImageUpload.single('image'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'image is required' });
+    const ext = (req.file.mimetype.split('/')[1] || 'png').replace('svg+xml', 'svg');
+    const blobName = `drug-ad-campaigns/${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`;
+    const url = await uploadBuffer(req.file.buffer, blobName, req.file.mimetype);
+    res.json({ url });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 router.get('/ad-campaigns', requireAuth, async (req, res) => {
   try {

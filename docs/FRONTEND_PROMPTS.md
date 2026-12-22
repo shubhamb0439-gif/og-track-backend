@@ -5225,8 +5225,13 @@ this is the established convention to match, not a bug in the API itself.
 
 ## 85. OG Plus — Drug Assist: Partner API Keys screen + Ad Campaigns screen
 
-**Status: backend already built and tested (company `ogplus` only — these endpoints
-404 for every other company, same as the existing drug-lookup API).** Two new,
+**Status: backend already built and tested. Drug Assist is now a real toggleable module
+(key: `drug_assist`), same system as every other module — only companies with it enabled
+in their `enabled_modules` can reach any of these routes (including the drug-lookup API
+itself). Right now that's only `ogplus`. A company without it enabled gets `403
+{ error, module: "drug_assist" }` from all of these, not a 404 — so if you build a fixed
+sidebar "is this module available" check anywhere, treat a 403 with `module` in the body
+the same way you already treat other modules' 403s, not as a hard error.** Two new,
 independent admin screens — not linked to each other in the UI beyond both living
 under an "OG Plus / Drug Assist" section. All routes below require the normal logged-in
 request (`Authorization: Bearer <token>`), same as any other screen in this app.
@@ -5309,3 +5314,37 @@ request (`Authorization: Bearer <token>`), same as any other screen in this app.
 5. Try creating a campaign with an empty companyName or a refSlug containing spaces or
    uppercase letters — confirm both are rejected with a plain error message, not a raw
    500.
+
+## 86. OG Plus — Drug Assist Ad Campaigns: upload button for the banner image (Prompt 85 follow-up)
+
+**Status: backend built and tested.** Prompt 85's "New/Edit ad campaign" form only had a
+plain `imageUrl` text field — no way to actually upload a banner image file. This adds the
+upload endpoint behind an "Upload image" button; the plain URL field should stay too (for
+anyone pasting an already-hosted image URL), the button is just a second way to fill it in.
+
+```
+POST /api/ogplus/drugs/ad-campaigns/upload-image
+  multipart/form-data, field name "image" (PNG, JPEG, WEBP, or SVG; 5MB max)
+  -> { url } on success
+
+  400 { error: "image is required" }       — no file in the request
+  400 (multer) if the file fails the type/size check — surface whatever message comes back
+```
+
+UI: in the New/Edit ad campaign modal, add an "Upload image" button next to (or instead of
+manually typing into) the Image URL field — same pattern as the company logo upload on the
+New/Edit Company modal, if you want to match an existing convention in this app: pick a
+file, POST it here, then set the form's `imageUrl` field to the returned `url` and show it
+in the existing live preview box. This endpoint only uploads and returns a URL — it does NOT
+create or touch any campaign row; you still POST/PATCH `/ad-campaigns` separately with that
+URL once the form is submitted, same as before.
+
+### How to test
+1. Open New ad campaign, click "Upload image", pick a small PNG — confirm the preview box
+   updates with the uploaded image (not a broken image icon) and the Image URL field now
+   shows a real `https://...blob.core.windows.net/...` URL.
+2. Submit the campaign — confirm it saves and shows correctly in the campaigns table/preview
+   afterward (i.e. the uploaded URL round-trips through a normal create, same as a
+   manually-typed URL would).
+3. Try uploading a non-image file (e.g. a .txt renamed to .png, or an actual .pdf) — confirm
+   you get a clear error message, not a silent failure or a broken image.

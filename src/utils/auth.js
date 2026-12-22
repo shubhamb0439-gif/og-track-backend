@@ -18,9 +18,14 @@ const REFRESH_TOKEN_TTL = '30d';
  * destructured to specific fields) so this one function works for every
  * caller's own shape — a tenant user ({userId, role, slug}) and a master
  * admin ({adminId, name, email, role}) alike.
+ *
+ * `ttlOverride` is optional (defaults to the normal 12h session TTL) — used
+ * by the MCP connector (src/routes/mcpOauth.js) to mint much shorter-lived
+ * tokens for a Claude connection, independent of the user's own browser
+ * session/refresh token.
  */
-function issueToken(payload) {
-  return jwt.sign(payload, config.app.jwtSecret, { expiresIn: ACCESS_TOKEN_TTL });
+function issueToken(payload, ttlOverride) {
+  return jwt.sign(payload, config.app.jwtSecret, { expiresIn: ttlOverride || ACCESS_TOKEN_TTL });
 }
 
 function verifyToken(token) {

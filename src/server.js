@@ -65,6 +65,9 @@ const birthdayRoutes = require('./routes/birthday');
 const sitaraRoutes = require('./routes/sitara');
 const drugsRoutes = require('./routes/drugs');
 const { drugsLookupRateLimit } = require('./middleware/drugsLookupRateLimit');
+const mcpOauthRoutes = require('./routes/mcpOauth');
+const mcpServerRoutes = require('./routes/mcpServer');
+const { buildOAuthProtectedResourceMetadata } = require('@modelcontextprotocol/server');
 
 const app = express();
 const server = http.createServer(app);
@@ -231,12 +234,57 @@ app.use('/api/:slug/birthday', resolveTenant, requireModule('birthday'), birthda
 // Sitara Bespoke module bundle (dashboard, people, stocks, orders) — any of
 // its 4 module keys unlocks the whole route file, same pattern as acc/hr above.
 app.use('/api/:slug/sitara', resolveTenant, requireModule(['sitara_dashboard', 'sitara_people', 'sitara_stocks', 'sitara_orders']), sitaraRoutes);
-// OG Plus drug-lookup API (src/routes/drugs.js) — public, no login, backs a
-// Chrome extension. Still goes through resolveTenant for free 404/403 on an
-// unknown/suspended slug; drugsRoutes itself hard-guards to slug 'ogplus'
-// (the only tenant with a `drugs` table) and gates every request behind its
-// own shared API key, checked inside the router, not requireAuth/JWT.
-app.use('/api/:slug/drugs', resolveTenant, drugsLookupRateLimit, drugsRoutes);
+// Drug Assist drug-lookup API (src/routes/drugs.js) — public, no login,
+// backs a Chrome extension and partner embed widgets. Gated like any other
+// module via requireModule('drug_assist'); the browser/widget-facing routes
+// additionally gate each request behind their own shared API key, checked
+// inside the router, not requireAuth/JWT.
+app.use('/api/:slug/drugs', resolveTenant, requireModule('drug_assist'), drugsLookupRateLimit, drugsRoutes);
+
+// MCP connector ("Bring-Your-Own-Claude") — gated via requireModule
+// ('mcp_connector') like any other module. The OAuth authorization-server
+// surface (/oauth/*) is mounted WITHOUT requireAuth at this level — it
+// issues the very tokens requireAuth later verifies, and checks the module
+// gate itself (see mcpOauth.js) so it can return a clear "not enabled"
+// error before a user even reaches the login form. The MCP resource server
+// (/mcp) DOES sit behind the unmodified requireAuth — its bearer token is a
+// real issueToken() output, so no new verification code runs here at all.
+app.use('/api/:slug/oauth', resolveTenant, mcpOauthRoutes);
+app.use('/api/:slug/mcp', resolveTenant, requireModule('mcp_connector'), requireAuth, mcpServerRoutes);
+
+// OAuth discovery documents for the MCP connector above — per-tenant since
+// each company's MCP endpoint is its own OAuth "resource"/issuer (mirrors
+// every other route's /api/:slug/... convention; resolveTenant gives a free
+// 404/403 on a bad/suspended slug, same as everywhere else). Public, no auth
+// — these must be fetchable before any token exists.
+function mcpOauthMetadataFor(slug) {
+  const issuer = `${config.app.publicBaseUrl}/api/${slug}`;
+  return {
+    issuer,
+    authorization_endpoint: `${issuer}/oauth/authorize`,
+    token_endpoint: `${issuer}/oauth/token`,
+    registration_endpoint: `${issuer}/oauth/register`,
+    response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+    code_challenge_methods_supported: ['S256'],
+    token_endpoint_auth_methods_supported: ['none'],
+    scopes_supported: ['aida_tools'],
+  };
+}
+app.get('/.well-known/oauth-protected-resource/api/:slug/mcp', resolveTenant, (req, res) => {
+  try {
+    const metadata = buildOAuthProtectedResourceMetadata({
+      resourceServerUrl: new URL(`${config.app.publicBaseUrl}/api/${req.company.slug}/mcp`),
+      oauthMetadata: mcpOauthMetadataFor(req.company.slug),
+      scopesSupported: ['aida_tools'],
+      resourceName: `OG Track — ${req.company.name}`,
+    });
+    res.json(metadata);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.get('/.well-known/oauth-authorization-server/api/:slug', resolveTenant, (req, res) => {
+  res.json(mcpOauthMetadataFor(req.company.slug));
+});
 
 // Serve uploaded files (written by the upload route) as static assets.
 app.use('/uploads', express.static(require('path').join(__dirname, '..', 'public', 'uploads')));
@@ -269,6 +317,12 @@ app.use('/aida-fillers', express.static(require('path').join(__dirname, '..', 'p
 // updated/re-deployed without a filename change.
 app.use('/widget', express.static(require('path').join(__dirname, '..', 'public', 'widget'), {
   maxAge: '1h',
+  // Same helmet() CORP override as /list in drugs.js — a partner site loading
+  // this script cross-origin would otherwise be silently blocked by the
+  // browser despite no CORS restriction being in play.
+  setHeaders(res) {
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  },
 }));
 
 // ── Fallback error handler ────────────────────────────────────────────────────

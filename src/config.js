@@ -81,6 +81,13 @@ module.exports = {
     // value from jwtSecret, not a reuse of it.
     jwtRefreshSecret: process.env.JWT_REFRESH_SECRET || `${required('JWT_SECRET')}::refresh-v1`,
     bcryptRounds: parseInt(process.env.BCRYPT_ROUNDS || '10', 10),
+    // This server's own public base URL — same env var/fallback
+    // drugAssist.widgetBaseUrl below already reads; pulled up here as a
+    // shared, generically-named constant so the MCP connector's OAuth
+    // discovery docs (src/routes/mcpOauth.js) don't read the env var a
+    // second time under a different name.
+    publicBaseUrl: process.env.OGTRACK_PUBLIC_BASE_URL
+      || 'https://og-track-backend-c9ergsc8fchygmez.centralindia-01.azurewebsites.net',
   },
   // AIDA roadmap item 21 — security hardening. CORS used to be wide open
   // (`cors()` with no options at all, reflecting any origin); this locks it
@@ -863,5 +870,13 @@ module.exports = {
     // superapp-backend (not browser-facing, so no need for a per-partner
     // key scheme here — just one shared secret between the two backends).
     adsInternalKey: process.env.OGPLUS_ADS_INTERNAL_KEY || null,
+    // This server's OWN public base URL — where drugassist-widget.js itself
+    // is served from (public/widget/, mounted at /widget in server.js), NOT
+    // publicSiteBaseUrl above (that's superapp-backend's domain, where the
+    // *pages* the widget links to live). Partner sites embed a <script src>
+    // pointing here. Defaults to this backend's known Azure App Service host
+    // in production; override for local dev (e.g. http://localhost:3001).
+    widgetBaseUrl: process.env.OGTRACK_PUBLIC_BASE_URL
+      || 'https://og-track-backend-c9ergsc8fchygmez.centralindia-01.azurewebsites.net',
   },
 };

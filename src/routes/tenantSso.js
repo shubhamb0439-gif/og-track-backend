@@ -6,6 +6,7 @@ const { issueTokenPair } = require('../utils/auth');
 const { recordLoginAttempt } = require('../utils/loginAttempts');
 const { createHandoffCode, consumeHandoffCode } = require('../utils/ssoHandoff');
 const { getTenantSsoMsalClient } = require('../utils/tenantSsoClient');
+const { createCode } = require('../utils/mcp/authCodeStore');
 
 // AIDA roadmap item 18 Phase 2 — tenant-user Microsoft SSO, mounted directly
 // at /api/tenant-sso (NOT under /api/:slug) since Entra needs ONE fixed,
@@ -31,7 +32,20 @@ router.get('/callback', async (req, res) => {
   const { code, state, error, error_description: errorDescription } = req.query;
 
   let slug = null;
+  // Set only when this callback is completing an in-progress MCP connector
+  // OAuth authorize request (src/routes/mcpOauth.js's /sso-start) instead of
+  // a normal frontend sign-in — see the branch near the bottom of this
+  // handler. The ORIGINAL 'tenant_sso_state' path below is byte-for-byte
+  // unchanged when this is null.
+  let mcpParams = null;
   const failureRedirect = (message) => {
+    if (mcpParams) {
+      const url = new URL(mcpParams.redirectUri);
+      url.searchParams.set('error', 'access_denied');
+      url.searchParams.set('error_description', message);
+      if (mcpParams.clientState) url.searchParams.set('state', mcpParams.clientState);
+      return res.redirect(url.toString());
+    }
     const url = new URL(config.tenantSso.frontendCallbackUrl);
     url.searchParams.set('error', message);
     if (slug) url.searchParams.set('slug', slug);
@@ -43,8 +57,9 @@ router.get('/callback', async (req, res) => {
 
   try {
     const decoded = jwt.verify(state, config.app.jwtSecret);
-    if (decoded.type !== 'tenant_sso_state' || !decoded.slug) throw new Error('bad state');
+    if (!decoded.slug || (decoded.type !== 'tenant_sso_state' && decoded.type !== 'tenant_sso_state_mcp')) throw new Error('bad state');
     slug = decoded.slug;
+    if (decoded.type === 'tenant_sso_state_mcp') mcpParams = decoded.mcp;
   } catch {
     return res.status(400).json({ error: 'This sign-in link is invalid or expired. Please start again from the company login page.' });
   }
@@ -86,6 +101,28 @@ router.get('/callback', async (req, res) => {
     if (user.status === 'rejected') {
       recordLoginAttempt({ scope: 'tenant_user', companySlug: slug, emailTried: user.email, ip: req.ip, success: false });
       return failureRedirect('Account request was rejected.');
+    }
+
+    // MCP connector authorize request, completing via SSO instead of the
+    // password form — create the MCP authorization code and redirect
+    // straight to Claude's own redirect_uri (NOT the frontend) with it, same
+    // shape as mcpOauth.js's password path. This is the only branch added by
+    // the MCP connector feature; everything below is the original SSO path.
+    if (mcpParams) {
+      const mcpCode = await createCode(db, {
+        clientId: mcpParams.clientId,
+        userId: user.id,
+        role: user.role,
+        redirectUri: mcpParams.redirectUri,
+        codeChallenge: mcpParams.codeChallenge,
+        codeChallengeMethod: mcpParams.codeChallengeMethod,
+        scope: mcpParams.scope,
+      });
+      recordLoginAttempt({ scope: 'tenant_user', companySlug: slug, emailTried: user.email, ip: req.ip, success: true });
+      const redirectUrl = new URL(mcpParams.redirectUri);
+      redirectUrl.searchParams.set('code', mcpCode);
+      if (mcpParams.clientState) redirectUrl.searchParams.set('state', mcpParams.clientState);
+      return res.redirect(redirectUrl.toString());
     }
 
     const { token, refreshToken } = issueTokenPair({ userId: user.id, role: user.role, slug: company.slug });
