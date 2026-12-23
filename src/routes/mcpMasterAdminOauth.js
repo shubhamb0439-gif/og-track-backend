@@ -37,6 +37,13 @@ const ACCESS_TOKEN_TTL = '45m';
 const ACCESS_TOKEN_TTL_SECONDS = 45 * 60;
 const SCOPE = 'aida_tools';
 
+// authCodeStore/connectionStore default to the TENANT table names
+// (mcp_oauth_authorization_codes / mcp_oauth_connections), which don't exist
+// in OGCore — this connector's rows live in the masteradmin_-prefixed tables
+// created by patch_23, so every call below passes the table name explicitly.
+const CODES_TABLE = 'masteradmin_mcp_oauth_authorization_codes';
+const CONNECTIONS_TABLE = 'masteradmin_mcp_oauth_connections';
+
 // Loopback calls (this route's own /authorize/submit, below) always look
 // like they come from 127.0.0.1 — see src/middleware/loginRateLimit.js's
 // `skip` for why that's exempted there. This route's own request IS the
@@ -268,7 +275,7 @@ router.post('/authorize/submit', mcpLoginRateLimit, express.urlencoded({ extende
       codeChallenge: authParams.code_challenge,
       codeChallengeMethod: authParams.code_challenge_method,
       scope: SCOPE,
-    });
+    }, CODES_TABLE);
     const redirect = new URL(authParams.redirect_uri);
     redirect.searchParams.set('code', code);
     if (body.state) redirect.searchParams.set('state', body.state);
@@ -321,7 +328,7 @@ router.post('/token', express.urlencoded({ extended: false }), async (req, res) 
   const body = { ...(req.query || {}), ...(req.body || {}) };
   try {
     if (body.grant_type === 'authorization_code') {
-      const row = await consumeCode(coreDb, body.code);
+      const row = await consumeCode(coreDb, body.code, CODES_TABLE);
       if (!row) return res.status(400).json({ error: 'invalid_grant', error_description: 'Code is invalid, expired, or already used.' });
       if (row.client_id !== body.client_id || row.redirect_uri !== body.redirect_uri) {
         return res.status(400).json({ error: 'invalid_grant', error_description: 'client_id/redirect_uri mismatch.' });
@@ -340,7 +347,7 @@ router.post('/token', express.urlencoded({ extended: false }), async (req, res) 
       const accessToken = issueToken({
         adminId: admin.id, role: 'masteradmin', adminRole: admin.role || 'super_admin', groupId: admin.group_id || null, token_use: 'mcp',
       }, ACCESS_TOKEN_TTL);
-      const refreshToken = await upsertConnection(coreDb, { clientId: row.client_id, userId: admin.id, scope: row.scope });
+      const refreshToken = await upsertConnection(coreDb, { clientId: row.client_id, userId: admin.id, scope: row.scope }, CONNECTIONS_TABLE);
       return res.json({
         access_token: accessToken, token_type: 'Bearer', expires_in: ACCESS_TOKEN_TTL_SECONDS,
         refresh_token: refreshToken, scope: row.scope,
@@ -348,7 +355,7 @@ router.post('/token', express.urlencoded({ extended: false }), async (req, res) 
     }
 
     if (body.grant_type === 'refresh_token') {
-      const conn = await getByRefreshToken(coreDb, body.refresh_token);
+      const conn = await getByRefreshToken(coreDb, body.refresh_token, CONNECTIONS_TABLE);
       if (!conn || conn.client_id !== body.client_id) {
         return res.status(400).json({ error: 'invalid_grant', error_description: 'Refresh token is invalid, revoked, or does not match client_id.' });
       }
@@ -359,7 +366,7 @@ router.post('/token', express.urlencoded({ extended: false }), async (req, res) 
       const accessToken = issueToken({
         adminId: admin.id, role: 'masteradmin', adminRole: admin.role || 'super_admin', groupId: admin.group_id || null, token_use: 'mcp',
       }, ACCESS_TOKEN_TTL);
-      const refreshToken = await rotateRefreshToken(coreDb, conn.id);
+      const refreshToken = await rotateRefreshToken(coreDb, conn.id, CONNECTIONS_TABLE);
       return res.json({
         access_token: accessToken, token_type: 'Bearer', expires_in: ACCESS_TOKEN_TTL_SECONDS,
         refresh_token: refreshToken, scope: conn.scope,
@@ -372,13 +379,13 @@ router.post('/token', express.urlencoded({ extended: false }), async (req, res) 
 
 // ── Connected-apps endpoints — for a future settings screen ─────────────────
 router.get('/connections', requireMasterAdminAidaAuth, async (req, res) => {
-  try { res.json(await listForUser(coreDb, req.admin.adminId)); }
+  try { res.json(await listForUser(coreDb, req.admin.adminId, CONNECTIONS_TABLE)); }
   catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.delete('/connections/:clientId', requireMasterAdminAidaAuth, async (req, res) => {
   try {
-    const removed = await revoke(coreDb, req.admin.adminId, req.params.clientId);
+    const removed = await revoke(coreDb, req.admin.adminId, req.params.clientId, CONNECTIONS_TABLE);
     if (!removed) return res.status(404).json({ error: 'No such connection.' });
     res.status(204).end();
   } catch (e) { res.status(500).json({ error: e.message }); }
