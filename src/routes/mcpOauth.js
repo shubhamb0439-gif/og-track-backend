@@ -57,6 +57,54 @@ function escapeHtml(s) {
   return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+// Some embedded OAuth webviews (seen in Claude Desktop's connector setup)
+// apply a strict Content-Security-Policy that blocks BOTH a native
+// <form method="POST"> submit ("form-action 'self'") AND an inline
+// <script> ("script-src 'self'", no 'unsafe-inline'/nonce/hash) — so this
+// has to be an external file served from this same origin (satisfies
+// 'self' in script-src) rather than an inline <script> block. Once it can
+// run, it does a fetch() + location.href navigation instead of a form
+// submit, which isn't a form submission and so isn't subject to
+// form-action either (matching how the plain <a href> SSO link already
+// works fine in the same webview). Falls back to a normal form submit
+// (server still supports it) if fetch itself is unavailable.
+const AUTHORIZE_JS = `(function () {
+  var form = document.getElementById('loginForm');
+  var errBox = document.getElementById('errBox');
+  if (!form || !window.fetch) return;
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var btn = form.querySelector('button[type=submit]');
+    btn.disabled = true;
+    var prevText = btn.textContent;
+    btn.textContent = 'Signing in\u2026';
+    var body = new URLSearchParams(new FormData(form));
+    fetch(form.getAttribute('action'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+      body: body.toString(),
+    })
+      .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, data: data }; }); })
+      .then(function (result) {
+        if (result.ok && result.data.redirect_url) {
+          window.location.href = result.data.redirect_url;
+          return;
+        }
+        errBox.textContent = (result.data && (result.data.error_description || result.data.error)) || 'Sign-in failed.';
+        errBox.style.display = 'block';
+        btn.disabled = false;
+        btn.textContent = prevText;
+      })
+      .catch(function () {
+        errBox.textContent = 'Something went wrong \u2014 please try again.';
+        errBox.style.display = 'block';
+        btn.disabled = false;
+        btn.textContent = prevText;
+      });
+  });
+})();
+`;
+
 /** Renders the login/consent page. `error` (optional) is shown above the form. */
 function renderAuthorizePage({ slug, companyName, params, error }) {
   const hidden = ['client_id', 'redirect_uri', 'state', 'code_challenge', 'code_challenge_method', 'scope']
@@ -95,51 +143,7 @@ function renderAuthorizePage({ slug, companyName, params, error }) {
   </form>
   ${ssoBlock}
 </div>
-<script>
-  // Some embedded OAuth webviews (seen in Claude Desktop's connector setup)
-  // apply a strict Content-Security-Policy with "form-action 'self'" that
-  // silently blocks a native <form method="POST"> submit — the button does
-  // nothing, no error, no request ever leaves the page. A script-driven
-  // fetch() + location.href navigation isn't a form submission, so it isn't
-  // subject to that directive (matching how the plain <a href> SSO link
-  // above already works fine in the same webview). Falls back to a normal
-  // form submit (server still supports it) if fetch itself is unavailable.
-  (function () {
-    var form = document.getElementById('loginForm');
-    var errBox = document.getElementById('errBox');
-    if (!form || !window.fetch) return;
-    form.addEventListener('submit', function (e) {
-      e.preventDefault();
-      var btn = form.querySelector('button[type=submit]');
-      btn.disabled = true;
-      var prevText = btn.textContent;
-      btn.textContent = 'Signing in…';
-      var body = new URLSearchParams(new FormData(form));
-      fetch(form.getAttribute('action'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
-        body: body.toString(),
-      })
-        .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, data: data }; }); })
-        .then(function (result) {
-          if (result.ok && result.data.redirect_url) {
-            window.location.href = result.data.redirect_url;
-            return;
-          }
-          errBox.textContent = (result.data && (result.data.error_description || result.data.error)) || 'Sign-in failed.';
-          errBox.style.display = 'block';
-          btn.disabled = false;
-          btn.textContent = prevText;
-        })
-        .catch(function () {
-          errBox.textContent = 'Something went wrong — please try again.';
-          errBox.style.display = 'block';
-          btn.disabled = false;
-          btn.textContent = prevText;
-        });
-    });
-  })();
-</script>
+<script src="/api/${encodeURIComponent(slug)}/oauth/authorize.js"></script>
 </body></html>`;
 }
 
@@ -182,6 +186,12 @@ router.post('/register', async (req, res) => {
       response_types: ['code'],
     });
   } catch (e) { res.status(500).json({ error: 'server_error', error_description: e.message }); }
+});
+
+// ── GET /authorize.js — the login page's client-side script, as a same-
+// origin file (see AUTHORIZE_JS above for why this can't be inline) ─────────
+router.get('/authorize.js', (req, res) => {
+  res.type('application/javascript').send(AUTHORIZE_JS);
 });
 
 // ── GET /authorize — shows the login/consent page ───────────────────────────
