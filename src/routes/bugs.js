@@ -52,17 +52,23 @@ function parseAttachmentUpload(req, res, next) {
 // The logged-in user (id, name, role) from the Bearer token — the same check
 // requireAuth makes, plus: the token must be for this company and the user
 // must exist here. 401 otherwise. Only the attachment endpoints require it.
+// { user } or { status, error }. `noTokenMessage` is the 401 text when no token was sent.
+async function resolveBugUser(req, noTokenMessage) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token) return { status: 401, error: noTokenMessage };
+  let payload;
+  try { payload = verifyToken(token); } catch { return { status: 401, error: 'Invalid or expired token' }; }
+  if (!payload.userId || (payload.slug && payload.slug !== req.company?.slug)) return { status: 401, error: 'This login is not for this company.' };
+  const user = await req.db('users').where({ id: payload.userId }).first();
+  if (!user) return { status: 401, error: 'User not found for this company.' };
+  return { user: { id: user.id, name: user.name, role: user.role || payload.role } };
+}
 async function requireBugUser(req, res, next) {
   try {
-    const header = req.headers.authorization || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7) : null;
-    if (!token) return res.status(401).json({ error: 'Please log in to view or change bug attachments.' });
-    let payload;
-    try { payload = verifyToken(token); } catch { return res.status(401).json({ error: 'Invalid or expired token' }); }
-    if (!payload.userId || (payload.slug && payload.slug !== req.company?.slug)) return res.status(401).json({ error: 'This login is not for this company.' });
-    const user = await req.db('users').where({ id: payload.userId }).first();
-    if (!user) return res.status(401).json({ error: 'User not found for this company.' });
-    req.bugUser = { id: user.id, name: user.name, role: user.role || payload.role };
+    const r = await resolveBugUser(req, 'Please log in to view or change bug attachments.');
+    if (r.error) return res.status(r.status).json({ error: r.error });
+    req.bugUser = r.user;
     next();
   } catch (e) { res.status(500).json({ error: e.message }); }
 }
@@ -89,6 +95,15 @@ const ATTACHMENTS_TABLE_MISSING = 'Bug attachments are not set up for this compa
 // People are stored by NAME on bugs and projects, so names are compared
 // trimmed and ignoring case.
 const sameName = (a, b) => !!a && !!b && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+// The project's member name lists from projects.extra_json ({} when none).
+async function projectMembers(req, projectId) {
+  if (!projectId) return {};
+  const project = await req.db('projects').where({ id: projectId }).first();
+  let extra = {};
+  try { extra = project && project.extra_json ? JSON.parse(project.extra_json) : {}; } catch { extra = {}; }
+  const list = (k) => (Array.isArray(extra[k]) ? extra[k] : []);
+  return { developers: list('developers'), testers: list('testers'), managers: list('managers') };
+}
 async function bugAccessFor(req, bug) {
   const user = req.bugUser;
   const isAdmin = ATTACHMENT_ADMIN_ROLES.has(user.role);
@@ -96,11 +111,8 @@ async function bugAccessFor(req, bug) {
   const isAssignee = sameName(bug.assignee, user.name);
   let canView = isAdmin || isReporter || isAssignee || ALL_BUGS_ROLES.has(user.role);
   if (!canView && bug.project_id) {
-    const project = await req.db('projects').where({ id: bug.project_id }).first();
-    let extra = {};
-    try { extra = project && project.extra_json ? JSON.parse(project.extra_json) : {}; } catch { extra = {}; }
-    const members = ['developers', 'testers', 'managers'].flatMap((k) => (Array.isArray(extra[k]) ? extra[k] : []));
-    canView = members.some((n) => sameName(n, user.name));
+    const m = await projectMembers(req, bug.project_id);
+    canView = [...m.developers, ...m.testers, ...m.managers].some((n) => sameName(n, user.name));
   }
   if (!canView && user.role) {
     // A custom role (users.role holds its name) that has the "All Bugs" permission.
@@ -151,10 +163,14 @@ async function attachmentsForBug(req, bugId) {
   const rows = await req.db('bug_attachments').where({ bug_id: bugId }).orderBy('created_at', 'asc');
   return rows.map(mapAttachment(req, bugId));
 }
-// Map(bugId -> count) in one grouped query (empty when the table isn't there yet).
-async function attachmentCounts(req) {
+// Map(bugId -> count) in one grouped query (empty when the table isn't there
+// yet), for every bug or just `bugIds`.
+async function attachmentCounts(req, bugIds = null) {
   if (!(await hasAttachmentsTable(req))) return new Map();
-  const rows = await req.db('bug_attachments').select('bug_id').count({ n: '*' }).groupBy('bug_id');
+  if (bugIds && !bugIds.length) return new Map();
+  let q = req.db('bug_attachments').select('bug_id').count({ n: '*' }).groupBy('bug_id');
+  if (bugIds) q = q.whereIn('bug_id', bugIds);
+  const rows = await q;
   return new Map(rows.map((r) => [r.bug_id, Number(r.n)]));
 }
 
@@ -170,6 +186,77 @@ async function appendAudit(db, bug, who, action) {
 const CLOSED_STATUSES = new Set(['Resolved', 'Fixed', 'Closed', "Won't Fix", 'Wont Fix', 'Not a Bug', 'Expected Behavior', 'NAB']);
 const ALLOWED_FOUND_BY = new Set(['Automation', 'Manual']);
 
+// ── Sub-bugs (dbo.bugs.parent_bug_id, sql/patch_bugs_parent_bug_id.sql) ───────
+// A sub-bug is a normal bug linked to the bug it was found in. One level only:
+// a sub-bug can't have sub-bugs. Every CLOSED_STATUSES value counts as done.
+const parentColumnByCompany = new Map();
+async function hasParentColumn(req) {
+  const key = req.company?.slug;
+  if (parentColumnByCompany.get(key)) return true;
+  const exists = await req.db.schema.hasColumn('bugs', 'parent_bug_id');
+  if (exists) parentColumnByCompany.set(key, true);
+  return exists;
+}
+const PARENT_COLUMN_MISSING = 'Sub-bugs are not set up for this company yet — run sql/patch_bugs_parent_bug_id.sql on its database.';
+const SUB_BUG_ACCESS_DENIED = "Only the parent bug's reporter, its assignee, the project's testers and admins can add or move sub-bugs.";
+const NO_SUB_SUB_BUGS = "Sub-bugs can't have sub-bugs";
+const isOpenStatus = (s) => !CLOSED_STATUSES.has(s);
+
+// May `user` add a sub-bug to `parent` (or move one onto / off it)? The
+// parent's reporter or assignee, a tester (role, or named in the project's
+// testers), or an admin.
+async function canManageSubBugs(req, user, parent) {
+  if (ATTACHMENT_ADMIN_ROLES.has(user.role) || user.role === 'tester') return true;
+  if (sameName(parent.reporter, user.name) || sameName(parent.assignee, user.name)) return true;
+  const m = await projectMembers(req, parent.project_id);
+  return m.testers ? m.testers.some((n) => sameName(n, user.name)) : false;
+}
+
+// Checks `parentId` as the new parent of bug `child` (null while creating).
+// Returns { parent } or { status, error, code }.
+async function checkNewParent(req, parentId, child, projectId) {
+  const parent = await req.db('bugs').where({ id: parentId }).first();
+  if (!parent) return { status: 400, error: `Parent bug ${parentId} not found.`, code: 'PARENT_NOT_FOUND' };
+  if (child && parent.id === child.id) return { status: 400, error: "A bug can't be its own sub-bug.", code: 'PARENT_IS_SELF' };
+  if (parent.parent_bug_id) return { status: 400, error: NO_SUB_SUB_BUGS, code: 'NO_SUB_SUB_BUGS' };
+  if (child && await req.db('bugs').where({ parent_bug_id: child.id }).first()) {
+    return { status: 400, error: NO_SUB_SUB_BUGS, code: 'NO_SUB_SUB_BUGS' }; // it has sub-bugs of its own
+  }
+  if ((projectId || null) !== (parent.project_id || null)) {
+    return { status: 400, error: 'A sub-bug must be in the same project as its parent.', code: 'PARENT_OTHER_PROJECT' };
+  }
+  return { parent };
+}
+
+// subBugs (summary rows) and subBugCounts for one bug; {} when the column isn't there.
+async function subBugsOf(req, bugId) {
+  if (!(await hasParentColumn(req))) return {};
+  const rows = await req.db('bugs').where({ parent_bug_id: bugId }).orderBy('created_at', 'asc');
+  const counts = await attachmentCounts(req, rows.map((r) => r.id));
+  return {
+    subBugs: rows.map((r) => ({
+      id: r.id, title: r.title, status: r.status, assignee: r.assignee, reporter: r.reporter,
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at,
+      attachmentCount: counts.get(r.id) || 0,
+    })),
+    subBugCounts: { total: rows.length, open: rows.filter((r) => isOpenStatus(r.status)).length },
+  };
+}
+
+// The full bug as GET /:id returns it: attachments + sub-bugs.
+async function fullBug(req, bugId) {
+  const row = await req.db('bugs').where({ id: bugId }).first();
+  if (!row) return null;
+  const attachments = await attachmentsForBug(req, bugId);
+  return { ...rowToBug(row), attachments, attachmentCount: attachments.length, ...(await subBugsOf(req, bugId)) };
+}
+// Re-sends a parent bug (its sub-bug list/counts changed) to everyone.
+async function broadcastBug(req, bugId) {
+  if (!bugId) return;
+  const bug = await fullBug(req, bugId);
+  if (bug) req.io.to(req.company.slug).emit('bug:updated', bug);
+}
+
 // Rehydrate a DB row into the shape the frontend expects (parse JSON columns).
 function rowToBug(row) {
   if (!row) return row;
@@ -179,6 +266,7 @@ function rowToBug(row) {
     sprintId: row.sprint_id || null,
     fixSummary: row.fix_summary,
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : (row.created_at || null),
+    parentBugId: row.parent_bug_id || null,
     ...row,
     furtherChanges: JSON.parse(row.further_changes || '[]'),
     audit: JSON.parse(row.audit_trail || '[]'),
@@ -208,18 +296,30 @@ router.get('/', async (req, res) => {
     if (req.query.projectId) q = q.where('project_id', req.query.projectId);
     const rows = await q;
     const counts = await attachmentCounts(req); // one grouped query for the whole list
-    res.json(rows.map((r) => ({ ...rowToBug(r), attachmentCount: counts.get(r.id) || 0 })));
+    // Sub-bug counts per parent, from the rows already loaded (a sub-bug is
+    // always in its parent's project, so a project filter keeps them together).
+    const subCounts = new Map();
+    for (const r of rows) {
+      if (!r.parent_bug_id) continue;
+      const c = subCounts.get(r.parent_bug_id) || { total: 0, open: 0 };
+      c.total++;
+      if (isOpenStatus(r.status)) c.open++;
+      subCounts.set(r.parent_bug_id, c);
+    }
+    res.json(rows.map((r) => ({
+      ...rowToBug(r), attachmentCount: counts.get(r.id) || 0,
+      subBugCounts: subCounts.get(r.id) || { total: 0, open: 0 },
+    })));
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // GET /api/:slug/bugs/:id — one bug with its attachment list (file contents
-// still need a login, via the download endpoint).
+// still need a login, via the download endpoint) and its sub-bugs.
 router.get('/:id', async (req, res) => {
   try {
-    const row = await req.db('bugs').where({ id: req.params.id }).first();
-    if (!row) return res.status(404).json({ error: 'Bug not found' });
-    const attachments = await attachmentsForBug(req, row.id);
-    res.json({ ...rowToBug(row), attachments, attachmentCount: attachments.length });
+    const bug = await fullBug(req, req.params.id);
+    if (!bug) return res.status(404).json({ error: 'Bug not found' });
+    res.json(bug);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -242,8 +342,31 @@ router.post('/', async (req, res) => {
     // project_id is a FK to projects(id), so coerce anything non-existent to NULL.
     let projectId = body.projectId || null;
     if (projectId === 'default') projectId = null;
-    let shortCode = 'BUG';
     let projectName = body.projectName || null;
+
+    // Sub-bug: needs a login; project and (if none given) assignee come from the parent.
+    let parent = null;
+    let subBugAuthor = null;
+    const parentBugId = typeof body.parentBugId === 'string' ? body.parentBugId.trim() : body.parentBugId;
+    if (parentBugId) {
+      if (!(await hasParentColumn(req))) return res.status(503).json({ error: PARENT_COLUMN_MISSING });
+      const who = await resolveBugUser(req, 'Please log in to add a sub-bug.');
+      if (who.error) return res.status(who.status).json({ error: who.error });
+      const found = await req.db('bugs').where({ id: parentBugId }).first();
+      if (!found) return res.status(400).json({ error: `Parent bug ${parentBugId} not found.`, code: 'PARENT_NOT_FOUND' });
+      if (!projectId) projectId = found.project_id || null;
+      const check = await checkNewParent(req, parentBugId, null, projectId);
+      if (check.error) return res.status(check.status).json({ error: check.error, code: check.code });
+      if (!(await canManageSubBugs(req, who.user, check.parent))) {
+        return res.status(403).json({ error: SUB_BUG_ACCESS_DENIED, code: 'SUB_BUG_ACCESS_DENIED' });
+      }
+      parent = check.parent;
+      subBugAuthor = who.user.name;
+      if (!body.projectId || body.projectId === 'default') projectName = parent.project_name || projectName;
+      if (!body.assignee) body.assignee = parent.assignee || null;
+    }
+
+    let shortCode = 'BUG';
     if (projectId) {
       const project = await req.db('projects').where({ id: projectId }).first();
       if (project) { shortCode = project.short_code || 'BUG'; projectName = projectName || project.name; }
@@ -255,7 +378,7 @@ router.post('/', async (req, res) => {
     const now = new Date();
 
     // Pull known fields out; everything else goes to extra_json.
-    const { title, description, reporter, assignee, status, projectName: _pn, projectId: _pid, ...rest } = body;
+    const { title, description, reporter, assignee, status, projectName: _pn, projectId: _pid, parentBugId: _parent, ...rest } = body;
 
     const bug = {
       id: bugId,
@@ -268,21 +391,35 @@ router.post('/', async (req, res) => {
       status: status || 'Open',
       fix_summary: '',
       further_changes: '[]',
-      audit_trail: JSON.stringify([{ who: reporter, action: silent ? 'Bug imported from Excel' : 'Bug raised', when: now.toISOString(), note: '' }]),
+      audit_trail: JSON.stringify([
+        { who: reporter, action: silent ? 'Bug imported from Excel' : 'Bug raised', when: now.toISOString(), note: '' },
+        ...(parent ? [{ who: subBugAuthor, action: `Created as sub-bug of ${parent.id}`, when: now.toISOString(), note: '' }] : []),
+      ]),
       created_at: now,
       extra_json: Object.keys(rest).length ? JSON.stringify(rest) : null,
+      ...(parent ? { parent_bug_id: parent.id } : {}),
     };
-    await req.db('bugs').insert(bug);
+    if (parent) {
+      await req.db.transaction(async (trx) => {
+        await trx('bugs').insert(bug);
+        await appendAudit(trx, parent, subBugAuthor, `Sub-bug ${bugId} added by ${subBugAuthor}`);
+      });
+    } else {
+      await req.db('bugs').insert(bug);
+    }
 
     const saved = rowToBug(await req.db('bugs').where({ id: bugId }).first());
     const pname = projectName ? `[${projectName}] ` : '';
     if (!silent) {
-      const notif = { icon: '🐛', bugId, time: now.toISOString(), read: false, msg: `${pname}New bug: "${saved.title}" [${bugId}]` };
+      const what = parent ? `New sub-bug of ${parent.id}` : 'New bug';
+      const notif = { icon: '🐛', bugId, time: now.toISOString(), read: false, msg: `${pname}${what}: "${saved.title}" [${bugId}]` };
       req.io.to(req.company.slug).emit('notification', { to: 'developer', ...notif });
       req.io.to(req.company.slug).emit('notification', { to: 'manager', ...notif, icon: '📋' });
     }
-    const created = { ...saved, attachments: [], attachmentCount: 0 }; // files are added right after, via /attachments
+    // files are added right after, via /attachments
+    const created = { ...saved, attachments: [], attachmentCount: 0, ...(await subBugsOf(req, bugId)) };
     req.io.to(req.company.slug).emit('bug:created', created);
+    if (parent) await broadcastBug(req, parent.id); // its sub-bug list and counts changed
     res.json(created);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -295,11 +432,62 @@ router.patch('/:id', async (req, res) => {
     const src = body._source; delete body._source;
     const fc = body._furtherChange; delete body._furtherChange;
     const retested = body._retested; delete body._retested;
+    const force = body.force === true; delete body.force;
 
     const existing = await req.db('bugs').where({ id }).first();
     if (!existing) return res.status(404).json({ error: 'Bug not found' });
 
+    // Closing a bug that still has open sub-bugs: 400, unless an admin sends force: true.
+    let forcedOpenSubBugs = 0;
+    let forcedBy = null;
+    if (body.status !== undefined && CLOSED_STATUSES.has(body.status) && body.status !== existing.status
+        && await hasParentColumn(req)) {
+      const open = (await req.db('bugs').where({ parent_bug_id: id }).select('status')).filter((r) => isOpenStatus(r.status)).length;
+      if (open > 0) {
+        if (!force) {
+          return res.status(400).json({ error: `This bug has ${open} open sub-bug(s). Resolve them first.`, code: 'OPEN_SUB_BUGS', openSubBugs: open });
+        }
+        const who = await resolveBugUser(req, 'Please log in as an admin to close a bug that has open sub-bugs.');
+        if (who.error) return res.status(who.status).json({ error: who.error });
+        if (!ATTACHMENT_ADMIN_ROLES.has(who.user.role)) {
+          return res.status(403).json({ error: 'Only an admin can close a bug that still has open sub-bugs.', code: 'FORCE_NOT_ALLOWED', openSubBugs: open });
+        }
+        forcedOpenSubBugs = open;
+        forcedBy = who.user.name;
+      }
+    }
+
+    // Move under another parent ("parentBugId": "PRJ-009") or make top-level ("parentBugId": null).
+    let move = null; // { from, to, by }
+    if (body.parentBugId !== undefined) {
+      const target = typeof body.parentBugId === 'string' ? (body.parentBugId.trim() || null) : (body.parentBugId || null);
+      const current = existing.parent_bug_id || null;
+      if (target !== current) {
+        if (!(await hasParentColumn(req))) return res.status(503).json({ error: PARENT_COLUMN_MISSING });
+        const who = await resolveBugUser(req, 'Please log in to move a sub-bug.');
+        if (who.error) return res.status(who.status).json({ error: who.error });
+        let newParent = null;
+        if (target) {
+          const check = await checkNewParent(req, target, existing, existing.project_id);
+          if (check.error) return res.status(check.status).json({ error: check.error, code: check.code });
+          newParent = check.parent;
+        }
+        const oldParent = current ? await req.db('bugs').where({ id: current }).first() : null;
+        for (const p of [oldParent, newParent]) {
+          if (p && !(await canManageSubBugs(req, who.user, p))) {
+            return res.status(403).json({ error: SUB_BUG_ACCESS_DENIED, code: 'SUB_BUG_ACCESS_DENIED' });
+          }
+        }
+        // Making it top-level with the old parent gone: any tester/admin may.
+        if (!oldParent && !newParent && !(await canManageSubBugs(req, who.user, existing))) {
+          return res.status(403).json({ error: SUB_BUG_ACCESS_DENIED, code: 'SUB_BUG_ACCESS_DENIED' });
+        }
+        move = { from: oldParent, fromId: current, to: newParent, by: who.user.name };
+      }
+    }
+
     const updates = { updated_at: new Date() };
+    if (move) updates.parent_bug_id = move.to ? move.to.id : null;
     if (body.status !== undefined) updates.status = body.status;
     if (body.assignee !== undefined) updates.assignee = body.assignee;
     if (body.fixSummary !== undefined) updates.fix_summary = body.fixSummary;
@@ -317,7 +505,23 @@ router.patch('/:id', async (req, res) => {
       updates.further_changes = JSON.stringify(arr);
     }
 
-    await req.db('bugs').where({ id }).update(updates);
+    if (move || forcedOpenSubBugs) {
+      await req.db.transaction(async (trx) => {
+        await trx('bugs').where({ id }).update(updates);
+        if (forcedOpenSubBugs) {
+          await appendAudit(trx, existing, forcedBy, `Closed as "${updates.status}" with ${forcedOpenSubBugs} open sub-bug(s) by ${forcedBy}`);
+        }
+        if (move) {
+          if (move.from) await appendAudit(trx, move.from, move.by, `Sub-bug ${id} removed by ${move.by}`);
+          if (move.to) await appendAudit(trx, move.to, move.by, `Sub-bug ${id} added by ${move.by}`);
+          await appendAudit(trx, existing, move.by, move.to
+            ? (move.fromId ? `Moved from sub-bug of ${move.fromId} to sub-bug of ${move.to.id}` : `Made a sub-bug of ${move.to.id}`)
+            : `Unlinked from ${move.fromId} — now a top-level bug`);
+        }
+      });
+    } else {
+      await req.db('bugs').where({ id }).update(updates);
+    }
     const bug = rowToBug(await req.db('bugs').where({ id }).first());
 
     const base = { bugId: id, time: new Date().toISOString(), read: false };
@@ -344,8 +548,13 @@ router.patch('/:id', async (req, res) => {
     // (e.g. the assigned developer's "Start working" / "Resolve") wiped the
     // bug's attachment count from everyone's list.
     const attachments = await attachmentsForBug(req, id);
-    const full = { ...bug, attachments, attachmentCount: attachments.length };
+    const full = { ...bug, attachments, attachmentCount: attachments.length, ...(await subBugsOf(req, id)) };
     req.io.to(req.company.slug).emit('bug:updated', full);
+    // Parents whose sub-bug list/counts changed (moved, or this sub-bug's status changed).
+    const parentsToRefresh = new Set();
+    if (move) { if (move.fromId) parentsToRefresh.add(move.fromId); if (move.to) parentsToRefresh.add(move.to.id); }
+    else if (existing.parent_bug_id && updates.status !== undefined && updates.status !== existing.status) parentsToRefresh.add(existing.parent_bug_id);
+    for (const parentId of parentsToRefresh) await broadcastBug(req, parentId);
     res.json(full);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -358,18 +567,33 @@ router.delete('/:id', async (req, res) => {
     if (!existing) return res.status(404).json({ error: 'Not found' });
     const silentDelete = req.query.silent === 'true';
 
+    // A parent can't be deleted while it has sub-bugs (they'd lose their link).
+    const hasParents = await hasParentColumn(req);
+    if (hasParents) {
+      const subBugCount = (await req.db('bugs').where({ parent_bug_id: id }).select('id')).length;
+      if (subBugCount > 0) {
+        return res.status(400).json({ error: 'Delete or move its sub-bugs first', code: 'HAS_SUB_BUGS', subBugCount });
+      }
+    }
+    const parentId = hasParents ? existing.parent_bug_id || null : null;
+
     // Its attachments go too: rows with the bug (one transaction), then the
     // files themselves (best effort — a leftover file is only logged).
     const attachments = (await hasAttachmentsTable(req)) ? await req.db('bug_attachments').where({ bug_id: id }) : [];
     await req.db.transaction(async (trx) => {
       if (attachments.length) await trx('bug_attachments').where({ bug_id: id }).delete();
       await trx('bugs').where({ id }).delete();
+      if (parentId) {
+        const parent = await trx('bugs').where({ id: parentId }).first();
+        if (parent) await appendAudit(trx, parent, existing.reporter, `Sub-bug ${id} deleted`);
+      }
     });
     for (const a of attachments) {
       try { await deleteBlob(a.blob_name, BUG_ATTACHMENTS_CONTAINER); }
       catch (e) { console.error(`[bugs] could not delete attachment file ${a.blob_name} of deleted bug ${id}: ${e.message}`); }
     }
     req.io.to(req.company.slug).emit('bug:deleted', { id });
+    if (parentId) await broadcastBug(req, parentId); // its sub-bug list and counts changed
 
     if (!silentDelete) {
       const pname = existing.project_name ? `[${existing.project_name}] ` : '';
