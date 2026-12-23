@@ -64,14 +64,15 @@ function renderAuthorizePage({ slug, companyName, params, error }) {
   label{display:block;font-size:13px;font-weight:600;margin:14px 0 4px;}
   input[type=email],input[type=password]{width:100%;padding:9px 10px;border:1px solid #d8dce6;border-radius:8px;font-size:14px;box-sizing:border-box;}
   button{width:100%;margin-top:18px;padding:10px;border:none;border-radius:8px;background:#4a3fd6;color:#fff;font-size:14px;font-weight:600;cursor:pointer;}
+  button:disabled{opacity:0.6;cursor:default;}
   .sso{display:block;text-align:center;margin-top:12px;padding:10px;border:1px solid #d8dce6;border-radius:8px;color:#1b1f2e;text-decoration:none;font-size:14px;}
   .err{background:#fdecec;color:#9c2f2f;border:1px solid #f3c9c9;border-radius:8px;padding:10px 12px;font-size:13px;margin-bottom:14px;}
 </style></head>
 <body><div class="card">
   <h1>Connect Claude to ${escapeHtml(companyName)}</h1>
   <p class="sub">Sign in with your OG Track account. Claude will only be able to do what your own role already allows.</p>
-  ${error ? `<div class="err">${escapeHtml(error)}</div>` : ''}
-  <form method="POST" action="/api/${encodeURIComponent(slug)}/oauth/authorize/submit">
+  <div id="errBox"${error ? '' : ' style="display:none"'} class="err">${escapeHtml(error || '')}</div>
+  <form id="loginForm" method="POST" action="/api/${encodeURIComponent(slug)}/oauth/authorize/submit">
     ${hidden}
     <label>Email</label>
     <input type="email" name="email" required autofocus>
@@ -80,7 +81,53 @@ function renderAuthorizePage({ slug, companyName, params, error }) {
     <button type="submit">Sign in &amp; connect</button>
   </form>
   ${ssoBlock}
-</div></body></html>`;
+</div>
+<script>
+  // Some embedded OAuth webviews (seen in Claude Desktop's connector setup)
+  // apply a strict Content-Security-Policy with "form-action 'self'" that
+  // silently blocks a native <form method="POST"> submit — the button does
+  // nothing, no error, no request ever leaves the page. A script-driven
+  // fetch() + location.href navigation isn't a form submission, so it isn't
+  // subject to that directive (matching how the plain <a href> SSO link
+  // above already works fine in the same webview). Falls back to a normal
+  // form submit (server still supports it) if fetch itself is unavailable.
+  (function () {
+    var form = document.getElementById('loginForm');
+    var errBox = document.getElementById('errBox');
+    if (!form || !window.fetch) return;
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var btn = form.querySelector('button[type=submit]');
+      btn.disabled = true;
+      var prevText = btn.textContent;
+      btn.textContent = 'Signing in…';
+      var body = new URLSearchParams(new FormData(form));
+      fetch(form.getAttribute('action'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+        body: body.toString(),
+      })
+        .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, data: data }; }); })
+        .then(function (result) {
+          if (result.ok && result.data.redirect_url) {
+            window.location.href = result.data.redirect_url;
+            return;
+          }
+          errBox.textContent = (result.data && (result.data.error_description || result.data.error)) || 'Sign-in failed.';
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = prevText;
+        })
+        .catch(function () {
+          errBox.textContent = 'Something went wrong — please try again.';
+          errBox.style.display = 'block';
+          btn.disabled = false;
+          btn.textContent = prevText;
+        });
+    });
+  })();
+</script>
+</body></html>`;
 }
 
 function validateAuthorizeParams(q) {
@@ -148,6 +195,16 @@ router.get('/authorize', async (req, res) => {
 // rate-limiting/login-audit behavior is 100% reused, never reimplemented.
 router.post('/authorize/submit', express.urlencoded({ extended: false }), async (req, res) => {
   const body = req.body || {};
+  // The login page's own inline script (see renderAuthorizePage) calls this
+  // endpoint via fetch() with Accept: application/json, since a native form
+  // POST gets silently blocked by some embedded OAuth webviews' CSP
+  // (form-action 'self') — seen in Claude Desktop's connector setup. JSON
+  // mode returns { redirect_url } / { error, error_description } instead of
+  // doing an HTML redirect/re-render, so the page's own script can navigate
+  // or show the error itself. A raw form POST (no Accept header, e.g. a
+  // non-JS fallback or a direct API caller) still gets the original
+  // redirect/re-render behavior, unchanged.
+  const wantsJson = (req.headers.accept || '').includes('application/json');
   const authParams = {
     response_type: 'code',
     client_id: body.client_id,
@@ -164,9 +221,11 @@ router.post('/authorize/submit', express.urlencoded({ extended: false }), async 
     return res.status(400).json({ error: 'invalid_request', error_description: 'Unknown client or redirect_uri mismatch.' });
   }
 
-  const rerender = (error) => res.type('html').send(renderAuthorizePage({
-    slug: req.company.slug, companyName: req.company.name, params: { ...authParams, state: body.state }, error,
-  }));
+  const fail = (error) => wantsJson
+    ? res.status(400).json({ error: 'invalid_grant', error_description: error })
+    : res.type('html').send(renderAuthorizePage({
+      slug: req.company.slug, companyName: req.company.name, params: { ...authParams, state: body.state }, error,
+    }));
 
   try {
     const loginUrl = new URL(`/api/${req.company.slug}/users/login`, config.aida.internalBaseUrl);
@@ -187,7 +246,7 @@ router.post('/authorize/submit', express.urlencoded({ extended: false }), async 
       clearTimeout(timeout);
     }
     const loginData = await loginRes.json().catch(() => ({}));
-    if (!loginRes.ok) return rerender(loginData.error || 'Sign-in failed.');
+    if (!loginRes.ok) return fail(loginData.error || 'Sign-in failed.');
 
     const user = stripPassword(loginData.user);
     const code = await createCode(req.db, {
@@ -202,10 +261,11 @@ router.post('/authorize/submit', express.urlencoded({ extended: false }), async 
     const redirect = new URL(authParams.redirect_uri);
     redirect.searchParams.set('code', code);
     if (body.state) redirect.searchParams.set('state', body.state);
+    if (wantsJson) return res.json({ redirect_url: redirect.toString() });
     res.redirect(redirect.toString());
   } catch (e) {
-    if (e.name === 'AbortError') return rerender('Sign-in timed out — please try again.');
-    rerender(e.message || 'Something went wrong — please try again.');
+    if (e.name === 'AbortError') return fail('Sign-in timed out — please try again.');
+    fail(e.message || 'Something went wrong — please try again.');
   }
 });
 
