@@ -1,5 +1,6 @@
 const express = require('express');
 const jwt = require('jsonwebtoken');
+const rateLimit = require('express-rate-limit');
 const config = require('../config');
 const requireModule = require('../middleware/requireModule');
 const { requireAuth, issueToken } = require('../utils/auth');
@@ -23,6 +24,18 @@ const router = express.Router();
 const ACCESS_TOKEN_TTL = '45m';
 const ACCESS_TOKEN_TTL_SECONDS = 45 * 60;
 const SCOPE = 'aida_tools'; // coarse by design — real enforcement is module+role, two layers down
+
+// This route's own request IS the real caller's IP (unlike the loopback call
+// it makes into /users/login below, which src/middleware/loginRateLimit.js
+// now exempts from its limiter for exactly this reason) — so this is the
+// correct place to throttle MCP login brute-forcing.
+const mcpLoginRateLimit = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'invalid_grant', error_description: 'Too many login attempts. Please try again in a few minutes.' },
+});
 
 router.use(requireModule('mcp_connector'));
 
@@ -192,8 +205,12 @@ router.get('/authorize', async (req, res) => {
 // ── POST /authorize/submit — password login path ───────────────────────────
 // Loops back into the real /api/:slug/users/login endpoint (same loopback
 // pattern src/aida/apiClient.js already uses) so sso_only/pending/rejected/
-// rate-limiting/login-audit behavior is 100% reused, never reimplemented.
-router.post('/authorize/submit', express.urlencoded({ extended: false }), async (req, res) => {
+// login-audit behavior is 100% reused, never reimplemented. Rate limiting is
+// the one exception: the loopback call always looks like it comes from
+// 127.0.0.1, so /users/login's own limiter is exempted for loopback callers
+// and this route applies its own (mcpLoginRateLimit, above), keyed on this
+// request's real caller IP instead.
+router.post('/authorize/submit', mcpLoginRateLimit, express.urlencoded({ extended: false }), async (req, res) => {
   const body = req.body || {};
   // The login page's own inline script (see renderAuthorizePage) calls this
   // endpoint via fetch() with Accept: application/json, since a native form
