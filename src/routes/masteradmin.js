@@ -8,27 +8,8 @@ const { sendWhatsAppMessage } = require('../aida/whatsapp');
 const { loginRateLimit } = require('../middleware/loginRateLimit');
 const { recordLoginAttempt } = require('../utils/loginAttempts');
 const { createHandoffCode, consumeHandoffCode } = require('../utils/ssoHandoff');
-
-// AIDA roadmap item 18 — Microsoft SSO. Built lazily (not at module load) so
-// a server with no MS_SSO_* env vars set keeps booting exactly like today —
-// same "soft-optional, no crash" convention as every other integration in
-// config.js. Cached after first build since ConfidentialClientApplication
-// is meant to be a long-lived singleton, not re-created per request.
-let _msalClient = null;
-function getMsalClient() {
-  if (!config.microsoftSso.enabled) return null;
-  if (!_msalClient) {
-    const { ConfidentialClientApplication } = require('@azure/msal-node');
-    _msalClient = new ConfidentialClientApplication({
-      auth: {
-        clientId: config.microsoftSso.clientId,
-        authority: `https://login.microsoftonline.com/${config.microsoftSso.tenantId}`,
-        clientSecret: config.microsoftSso.clientSecret,
-      },
-    });
-  }
-  return _msalClient;
-}
+const { getMasterAdminSsoMsalClient: getMsalClient } = require('../utils/masterAdminSsoClient');
+const { createCode } = require('../utils/mcp/authCodeStore');
 
 const multer = require('multer');
 const path = require('path');
@@ -188,15 +169,45 @@ router.get('/sso/login', async (req, res) => {
 // putting the real JWTs in this redirect's URL (see utils/ssoHandoff.js).
 router.get('/sso/callback', async (req, res) => {
   if (!config.microsoftSso.enabled) return res.status(503).json({ error: 'Microsoft SSO is not configured on this server.' });
+  // Set only when this callback is completing an in-progress master-admin
+  // MCP connector OAuth authorize request (mcpMasterAdminOauth.js's
+  // /sso-start) instead of a normal frontend sign-in — see the branch near
+  // the bottom of this handler. The ORIGINAL (no `state`) path below is
+  // byte-for-byte unchanged when this is null, same technique as
+  // tenantSso.js's tenant_sso_state_mcp branch.
+  let mcpParams = null;
   const failureRedirect = (message) => {
+    if (mcpParams) {
+      const url = new URL(mcpParams.redirectUri);
+      url.searchParams.set('error', 'access_denied');
+      url.searchParams.set('error_description', message);
+      if (mcpParams.clientState) url.searchParams.set('state', mcpParams.clientState);
+      return res.redirect(url.toString());
+    }
     const url = new URL(config.microsoftSso.frontendCallbackUrl);
     url.searchParams.set('error', message);
     return res.redirect(url.toString());
   };
 
-  const { code, error, error_description: errorDescription } = req.query;
+  const { code, error, error_description: errorDescription, state } = req.query;
   if (error) return failureRedirect(errorDescription || error);
   if (!code) return res.status(400).json({ error: 'Missing authorization code' });
+
+  // The existing frontend sign-in flow never sends `state` at all (its own
+  // /sso/login above doesn't pass one to getAuthCodeUrl) — only the MCP
+  // connector's /sso-start does, so any `state` reaching here was minted by
+  // that route and must decode cleanly, or this is treated as a hard
+  // failure rather than silently falling back to the frontend flow.
+  if (state) {
+    try {
+      const jwt = require('jsonwebtoken');
+      const decoded = jwt.verify(state, config.app.jwtSecret);
+      if (decoded.type !== 'masteradmin_sso_state_mcp') throw new Error('bad state');
+      mcpParams = decoded.mcp;
+    } catch {
+      return res.status(400).json({ error: 'This sign-in link is invalid or expired. Please start again from the connector page.' });
+    }
+  }
 
   let emailForLog = 'unknown';
   try {
@@ -228,8 +239,25 @@ router.get('/sso/callback', async (req, res) => {
       return failureRedirect('This account is not active.');
     }
 
-    const { token, refreshToken } = issueTokenPair(adminTokenPayload(admin));
     recordLoginAttempt({ scope: 'masteradmin', emailTried: admin.email, ip: req.ip, success: true });
+
+    if (mcpParams) {
+      const mcpCode = await createCode(coreDb, {
+        clientId: mcpParams.clientId,
+        userId: admin.id,
+        role: 'masteradmin',
+        redirectUri: mcpParams.redirectUri,
+        codeChallenge: mcpParams.codeChallenge,
+        codeChallengeMethod: mcpParams.codeChallengeMethod,
+        scope: mcpParams.scope,
+      });
+      const redirectUrl = new URL(mcpParams.redirectUri);
+      redirectUrl.searchParams.set('code', mcpCode);
+      if (mcpParams.clientState) redirectUrl.searchParams.set('state', mcpParams.clientState);
+      return res.redirect(redirectUrl.toString());
+    }
+
+    const { token, refreshToken } = issueTokenPair(adminTokenPayload(admin));
     const handoffCode = createHandoffCode({
       token, refreshToken,
       admin: { id: admin.id, name: admin.name, email: admin.email, profilePictureUrl: admin.profile_picture_url || null },

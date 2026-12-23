@@ -67,6 +67,9 @@ const drugsRoutes = require('./routes/drugs');
 const { drugsLookupRateLimit } = require('./middleware/drugsLookupRateLimit');
 const mcpOauthRoutes = require('./routes/mcpOauth');
 const mcpServerRoutes = require('./routes/mcpServer');
+const mcpMasterAdminOauthRoutes = require('./routes/mcpMasterAdminOauth');
+const mcpMasterAdminServerRoutes = require('./routes/mcpMasterAdminServer');
+const { requireMasterAdminAidaAuth } = require('./aida/auth');
 const { buildOAuthProtectedResourceMetadata } = require('@modelcontextprotocol/server');
 
 const app = express();
@@ -249,8 +252,52 @@ app.use('/api/:slug/drugs', resolveTenant, requireModule('drug_assist'), drugsLo
 // error before a user even reaches the login form. The MCP resource server
 // (/mcp) DOES sit behind the unmodified requireAuth — its bearer token is a
 // real issueToken() output, so no new verification code runs here at all.
+
+// Master-admin/group-admin variant — no tenant slug to resolve (a master
+// admin isn't scoped to one company's database), so these mount at a fixed
+// path instead of /api/:slug/... . See mcpMasterAdminOauth.js's own doc
+// comment for how this differs from the tenant connector below. Registered
+// BEFORE the /api/:slug/... mounts below — Express tries routers in
+// registration order, and /api/:slug/oauth would otherwise match
+// "masteradmin" as if it were a company slug, 404-ing via resolveTenant
+// before this fixed-path router ever got a chance to run.
+app.use('/api/masteradmin/oauth', mcpMasterAdminOauthRoutes);
+app.use('/api/masteradmin/mcp', requireMasterAdminAidaAuth, mcpMasterAdminServerRoutes);
+
 app.use('/api/:slug/oauth', resolveTenant, mcpOauthRoutes);
 app.use('/api/:slug/mcp', resolveTenant, requireModule('mcp_connector'), requireAuth, mcpServerRoutes);
+
+// Discovery documents for the master-admin connector — registered BEFORE
+// the generic /api/:slug/... discovery routes below, since Express tries
+// routes in registration order and /api/:slug would otherwise match
+// "masteradmin" as if it were a company slug (and 404 via resolveTenant,
+// since no company is actually named that).
+const masterAdminOauthIssuer = `${config.app.publicBaseUrl}/api/masteradmin`;
+const masterAdminOauthMetadata = {
+  issuer: masterAdminOauthIssuer,
+  authorization_endpoint: `${masterAdminOauthIssuer}/oauth/authorize`,
+  token_endpoint: `${masterAdminOauthIssuer}/oauth/token`,
+  registration_endpoint: `${masterAdminOauthIssuer}/oauth/register`,
+  response_types_supported: ['code'],
+  grant_types_supported: ['authorization_code', 'refresh_token'],
+  code_challenge_methods_supported: ['S256'],
+  token_endpoint_auth_methods_supported: ['none'],
+  scopes_supported: ['aida_tools'],
+};
+app.get('/.well-known/oauth-protected-resource/api/masteradmin/mcp', (req, res) => {
+  try {
+    const metadata = buildOAuthProtectedResourceMetadata({
+      resourceServerUrl: new URL(`${masterAdminOauthIssuer}/mcp`),
+      oauthMetadata: masterAdminOauthMetadata,
+      scopesSupported: ['aida_tools'],
+      resourceName: 'OG Track — Master Admin',
+    });
+    res.json(metadata);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.get('/.well-known/oauth-authorization-server/api/masteradmin', (req, res) => {
+  res.json(masterAdminOauthMetadata);
+});
 
 // OAuth discovery documents for the MCP connector above — per-tenant since
 // each company's MCP endpoint is its own OAuth "resource"/issuer (mirrors
