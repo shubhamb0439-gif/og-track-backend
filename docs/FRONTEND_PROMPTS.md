@@ -5348,3 +5348,76 @@ URL once the form is submitted, same as before.
    manually-typed URL would).
 3. Try uploading a non-image file (e.g. a .txt renamed to .png, or an actual .pdf) — confirm
    you get a clear error message, not a silent failure or a broken image.
+
+---
+
+## 87. Inventory — show "Inward" (stock received from a vendor via Inward/Outward) on both the Item detail page and the Vendor detail page
+
+**Status: backend already supports this fully — no backend change needed, this is a display gap
+only.** The Item detail page already shows "Purchase History" (PO-based receipts), "Assembled
+History", "Used History" and "Delivered History" sections, and the Vendor detail page already
+shows "Purchase History" (PO-based). Neither page shows the vendor's manual **Inward** entries —
+the ones created from the Inventory → Inward/Outward screen's "Inward" form, where you pick a
+component and either a customer OR a vendor (not tied to any Purchase Order) and a quantity that
+immediately adds to that item's stock. These entries already affect the item's stock number
+correctly today — they're just invisible on both detail pages, which makes a stock increase look
+unexplained until you go find it in the standalone Inward/Outward history screen.
+
+### Existing endpoint (already live, already used by the Inward/Outward screen itself)
+```
+GET /api/:slug/inventory/returns?itemId=<itemId>      — every Inward entry for one item
+GET /api/:slug/inventory/returns?vendorId=<vendorId>  — every Inward entry for one vendor
+```
+("Inward" is this app's internal name for an `inv_stock_returns` row — don't be thrown by the
+route name `/returns`; it covers both customer returns AND vendor-attributed inward receipts,
+distinguished by whether `customerId` or `vendorId` is set on the row.)
+
+Response: an array of
+```ts
+{
+  id: string, batchId: string | null,
+  itemId: string, itemName: string | null, itemCode: string | null,
+  quantity: number, returnDate: string, details: string | null,
+  customerId: string | null, customerName: string | null,
+  vendorId: string | null, vendorName: string | null,
+  invoiceNumber: string | null,
+  createdBy: string | null, createdAt: string,
+  unitCost: number | null, totalCost: number | null, currency: 'INR',
+}
+```
+Rows where `vendorId` is set (and `customerId` is null) are the ones relevant here — rows with a
+`customerId` instead are genuine customer returns and should keep showing wherever customer
+returns already show, if anywhere.
+
+```
+Item detail page: add a new "Inward History" section (same table styling as the existing
+"Purchase History" table on that page — Date / Vendor / Quantity / Unit Cost / Invoice # /
+Notes columns), fetching GET /inventory/returns?itemId=<this item's id> and showing only the
+rows where vendorId is set. Put it right after "Purchase History" and before "Assembled
+History", so the page reads as: PO receipts, then manual vendor inward, then what happened to
+the stock (assembled/used/delivered). Show "No inward history." when the list is empty, same
+style as the existing "No assembly/usage/delivery history." empty states on this page.
+
+Vendor detail page: add a new "Inward" section (same table styling as the existing "Purchase
+History" table on that page — Date / Item / Quantity / Unit Cost / Invoice # / Notes columns),
+fetching GET /inventory/returns?vendorId=<this vendor's id>. Put it right after "Purchase
+History". Show an empty state consistent with the rest of that page when there are no inward
+entries for this vendor.
+
+Both sections should update live the same way the rest of each page already does if sockets are
+wired there (inv:item_updated already fires on every Inward create — no new event needed, just
+make sure whatever refetches the page's other data also refetches this).
+```
+
+### How to test
+1. From Inventory → Inward/Outward, record a new Inward entry for an existing component,
+   selecting a **vendor** (not a customer) — note the item, quantity, and vendor used.
+2. Open that item's detail page — confirm the new "Inward History" section shows the entry with
+   the correct vendor name, quantity, date, and unit cost.
+3. Open that vendor's detail page — confirm the new "Inward" section shows the same entry with
+   the correct item name, quantity, date, and unit cost.
+4. Record a second Inward entry for the same item but with a **customer** instead of a vendor —
+   confirm it does NOT appear in either page's new sections (customer-attributed Inward is out of
+   scope for this prompt).
+5. Delete the vendor-attributed Inward entry from the Inward/Outward screen — confirm it
+   disappears from both the item's and the vendor's detail pages.

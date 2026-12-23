@@ -170,11 +170,22 @@ router.post('/authorize/submit', express.urlencoded({ extended: false }), async 
 
   try {
     const loginUrl = new URL(`/api/${req.company.slug}/users/login`, config.aida.internalBaseUrl);
-    const loginRes = await fetch(loginUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: body.email, password: body.password }),
-    });
+    // Fails fast instead of hanging if the internal loopback is ever slow/
+    // unreachable (seen once as a stuck submit button with no error shown —
+    // this turns that into a clear, retryable message).
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 10_000);
+    let loginRes;
+    try {
+      loginRes = await fetch(loginUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: body.email, password: body.password }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
     const loginData = await loginRes.json().catch(() => ({}));
     if (!loginRes.ok) return rerender(loginData.error || 'Sign-in failed.');
 
@@ -193,6 +204,7 @@ router.post('/authorize/submit', express.urlencoded({ extended: false }), async 
     if (body.state) redirect.searchParams.set('state', body.state);
     res.redirect(redirect.toString());
   } catch (e) {
+    if (e.name === 'AbortError') return rerender('Sign-in timed out — please try again.');
     rerender(e.message || 'Something went wrong — please try again.');
   }
 });
