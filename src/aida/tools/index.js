@@ -32,6 +32,7 @@ const MODULE_TOOL_FILES = [
   { tools: require('./masteradmin'), category: 'Other' },
   { tools: require('./masteradminCrossTenant') },
   { tools: require('./devops'), category: 'Developer Tools' },
+  { tools: require('./moduleForking'), category: 'Developer Tools' },
   { tools: require('./webResearch'), category: 'Web Research' },
   { tools: require('./dataViz'), category: 'Data Visualization' },
   { tools: require('./actions/makePdf') },

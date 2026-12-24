@@ -209,6 +209,44 @@ async function runSchemaScripts(tenantPool, companyId, slug, moduleKeys, { alway
 }
 
 /**
+ * Bespoke module forking (src/aida/jobs/jobKinds/forkModule.js,
+ * src/utils/moduleVariantDispatch.js) — a company's own schema additions for
+ * its bespoke module copies aren't in MODULE_TO_SCRIPT (that map is for base
+ * modules shared by every tenant), so runSchemaScripts above never picks them
+ * up. Reads company.module_overrides directly instead and runs whichever
+ * schemaFile each override names, from ogtrack-sql-schema/tenant/variants/ —
+ * same already-exists-skipping as every other schema script, safe to re-run.
+ * A no-op for the overwhelming majority of companies with no overrides set.
+ */
+async function runModuleOverrideScripts(tenantPool, companyId, slug, company) {
+  let overrides;
+  try {
+    overrides = JSON.parse(company?.module_overrides || '{}');
+  } catch {
+    overrides = {};
+  }
+  for (const [moduleKey, override] of Object.entries(overrides)) {
+    if (!override?.schemaFile) continue;
+    const step = `run_variant_${override.schemaFile}`;
+    await log(companyId, step, 'pending');
+    const scriptPath = path.join(SQL_DIR, 'variants', override.schemaFile);
+    if (!fs.existsSync(scriptPath)) {
+      await log(companyId, step, 'failed', `File not found: ${scriptPath}`);
+      continue;
+    }
+    const { skipped, failed, failureMessages, totalBatches } = await runSqlFileAgainstPool(tenantPool, scriptPath);
+    if (failed > 0) {
+      await log(companyId, step, 'failed', `${failed} statement(s) failed, ${skipped} already existed — ${failureMessages.join(' | ')}`);
+    } else if (skipped === totalBatches) {
+      await log(companyId, step, 'success', 'Already up to date — nothing new to create');
+    } else {
+      await log(companyId, step, 'success', skipped ? `${skipped} object(s) already existed, rest created` : undefined);
+    }
+    console.log(`[provisioning] ${slug}: variant override "${moduleKey}" (${override.schemaFile}) done (skipped ${skipped}, failed ${failed})`);
+  }
+}
+
+/**
  * Runs one .sql file's GO-separated batches against an already-connected
  * pool, skipping "already exists" failures exactly like runSchemaScripts
  * above (extracted so a single ad-hoc file — e.g. a module-builder agent's
@@ -309,6 +347,7 @@ async function provisionTenant(company, enabledModules, adminInfo = null) {
     });
 
     await runSchemaScripts(tenantPool, companyId, slug, enabledModules);
+    await runModuleOverrideScripts(tenantPool, companyId, slug, company);
 
     // ── Seed the first superadmin account ─────────────────────────────────
     // A brand-new tenant's users table is empty. Normal registration puts
@@ -379,6 +418,7 @@ async function provisionModulesForExistingCompany(company, moduleKeys) {
       },
     });
     await runSchemaScripts(tenantPool, companyId, slug, moduleKeys);
+    await runModuleOverrideScripts(tenantPool, companyId, slug, company);
     console.log(`[provisioning] ${slug}: module re-provision complete`);
   } catch (e) {
     await log(companyId, 'connect_tenant_db', 'failed', e.message);

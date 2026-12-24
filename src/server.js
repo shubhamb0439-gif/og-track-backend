@@ -29,6 +29,7 @@ function isAllowedOrigin(origin) {
 const resolveTenant = require('./middleware/resolveTenant');
 const requireModule = require('./middleware/requireModule');
 const { requireAuth } = require('./utils/auth');
+const { moduleVariant } = require('./utils/moduleVariantDispatch');
 
 const companiesRoutes = require('./routes/companies');
 const masteradminRoutes = require('./routes/masteradmin');
@@ -173,17 +174,17 @@ app.use('/api/:slug/users', resolveTenant, usersRoutes);
 // sub_tickets, each gated per-kpiKey inside dashboardRoutes itself rather
 // than one blanket requireModule here (see routes/dashboard.js).
 app.use('/api/:slug/dashboard', resolveTenant, dashboardRoutes);
-app.use('/api/:slug/projects', resolveTenant, requireModule('projects'), projectsRoutes);
-app.use('/api/:slug/bugs', resolveTenant, requireModule('bugs'), bugsRoutes);
-app.use('/api/:slug/sprints', resolveTenant, requireModule('sprints'), sprintsRoutes);
-app.use('/api/:slug/stories', resolveTenant, requireModule('sprints'), storiesRoutes);
+app.use('/api/:slug/projects', resolveTenant, requireModule('projects'), moduleVariant('projects', projectsRoutes));
+app.use('/api/:slug/bugs', resolveTenant, requireModule('bugs'), moduleVariant('bugs', bugsRoutes));
+app.use('/api/:slug/sprints', resolveTenant, requireModule('sprints'), moduleVariant('sprints', sprintsRoutes));
+app.use('/api/:slug/stories', resolveTenant, requireModule('sprints'), moduleVariant('stories', storiesRoutes));
 // Test Cases — GET is open to any authenticated tenant user; POST/PATCH/DELETE
 // are further gated to the 'tester' role inside testCasesRoutes via requireRole.
-app.use('/api/:slug/test-cases', resolveTenant, requireModule('test_cases'), requireAuth, testCasesRoutes);
-app.use('/api/:slug/sub-tickets', resolveTenant, requireModule('sub_tickets'), subTicketsRoutes);
+app.use('/api/:slug/test-cases', resolveTenant, requireModule('test_cases'), requireAuth, moduleVariant('test_cases', testCasesRoutes));
+app.use('/api/:slug/sub-tickets', resolveTenant, requireModule('sub_tickets'), moduleVariant('sub_tickets', subTicketsRoutes));
 app.use('/api/:slug/roles', resolveTenant, rolesRoutes);
-app.use('/api/:slug/attendance', resolveTenant, requireModule('attendance'), attendanceRoutes);
-app.use('/api/:slug/conversations', resolveTenant, requireModule('messages'), messagingRoutes);
+app.use('/api/:slug/attendance', resolveTenant, requireModule('attendance'), moduleVariant('attendance', attendanceRoutes));
+app.use('/api/:slug/conversations', resolveTenant, requireModule('messages'), moduleVariant('conversations', messagingRoutes));
 // Accounting suite (clients, time-entries, eod-reports, eod-routes) — any
 // accounting-related module checkbox unlocks it (a company can enable Timer
 // and EOD Reports without Clients, e.g. Cajo, and still needs those routes).
@@ -195,16 +196,16 @@ app.use('/api/:slug/hr', resolveTenant, requireModule(['hr_dashboard','hr_jobs',
 // sales/crm — gated behind 'zoho_books' like any other module, on top of
 // the existing role check (accounts_manager/superadmin) inside zohoRoutes
 // and whether master admin has actually linked this company to a connection.
-app.use('/api/:slug/zoho', resolveTenant, requireModule('zoho_books'), zohoRoutes);
+app.use('/api/:slug/zoho', resolveTenant, requireModule('zoho_books'), moduleVariant('zoho', zohoRoutes));
 // Sales / CRM funnel (leads, prospects, customers, sales log) — gated by crm.
-app.use('/api/:slug/crm', resolveTenant, requireModule('crm'), crmRoutes);
+app.use('/api/:slug/crm', resolveTenant, requireModule('crm'), moduleVariant('crm', crmRoutes));
 // Inventory (vendors, items, purchases) — gated by inventory.
-app.use('/api/:slug/inventory', resolveTenant, requireModule('inventory'), inventoryRoutes);
+app.use('/api/:slug/inventory', resolveTenant, requireModule('inventory'), moduleVariant('inventory', inventoryRoutes));
 // Manufacturing (BOMs, assemblies) — gated by manufacturing. Its tables have
 // FKs into inventory's tables, so masteradmin.html enforces that a company
 // can't have manufacturing without inventory also being enabled.
-app.use('/api/:slug/manufacturing', resolveTenant, requireModule('manufacturing'), manufacturingRoutes);
-app.use('/api/:slug/sales', resolveTenant, requireModule('sales'), salesRoutes);
+app.use('/api/:slug/manufacturing', resolveTenant, requireModule('manufacturing'), moduleVariant('manufacturing', manufacturingRoutes));
+app.use('/api/:slug/sales', resolveTenant, requireModule('sales'), moduleVariant('sales', salesRoutes));
 app.use('/api/:slug/upload', resolveTenant, uploadRoutes);
 // AIDA — the AI orchestration layer (domain.com/<slug>/aida in the frontend).
 // Not gated by requireModule: it's not a module, it's a layer over every
@@ -230,10 +231,10 @@ app.use('/api/tenant-sso', tenantSsoRoutes);
 // type flow, not behind masteradmin auth (see flowWebhookRouter's own doc
 // comment in routes/aida.js).
 app.use('/api/aida/flows-webhook', flowWebhookRouter);
-app.use('/api/:slug/to_do_list', resolveTenant, requireModule('to_do_list'), to_do_listRoutes);
-app.use('/api/:slug/token', resolveTenant, requireModule('token'), tokenRoutes);
-app.use('/api/:slug/notes', resolveTenant, requireModule('notes'), notesRoutes);
-app.use('/api/:slug/birthday', resolveTenant, requireModule('birthday'), birthdayRoutes);
+app.use('/api/:slug/to_do_list', resolveTenant, requireModule('to_do_list'), moduleVariant('to_do_list', to_do_listRoutes));
+app.use('/api/:slug/token', resolveTenant, requireModule('token'), moduleVariant('token', tokenRoutes));
+app.use('/api/:slug/notes', resolveTenant, requireModule('notes'), moduleVariant('notes', notesRoutes));
+app.use('/api/:slug/birthday', resolveTenant, requireModule('birthday'), moduleVariant('birthday', birthdayRoutes));
 // Sitara Bespoke module bundle (dashboard, people, stocks, orders) — any of
 // its 4 module keys unlocks the whole route file, same pattern as acc/hr above.
 app.use('/api/:slug/sitara', resolveTenant, requireModule(['sitara_dashboard', 'sitara_people', 'sitara_stocks', 'sitara_orders']), sitaraRoutes);
@@ -242,7 +243,7 @@ app.use('/api/:slug/sitara', resolveTenant, requireModule(['sitara_dashboard', '
 // module via requireModule('drug_assist'); the browser/widget-facing routes
 // additionally gate each request behind their own shared API key, checked
 // inside the router, not requireAuth/JWT.
-app.use('/api/:slug/drugs', resolveTenant, requireModule('drug_assist'), drugsLookupRateLimit, drugsRoutes);
+app.use('/api/:slug/drugs', resolveTenant, requireModule('drug_assist'), drugsLookupRateLimit, moduleVariant('drugs', drugsRoutes));
 
 // MCP connector ("Bring-Your-Own-Claude") — gated via requireModule
 // ('mcp_connector') like any other module. The OAuth authorization-server

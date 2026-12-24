@@ -50,6 +50,12 @@ const kinds = {
   // at once (see docs/AIDA_PHASE2_MODULE_BUILDER_PLAN.md) — resume merges
   // BOTH PRs, onReject closes BOTH and tears down the live preview it booted.
   create_module: require('./createModule'),
+  // Bespoke per-company module forking — copies an existing base module's
+  // route file into a new per-company variant and edits ONLY the copy (see
+  // forkModule.js's own header for the full design). resume() merges the PR,
+  // writes companies.module_overrides, and provisions any new schema file
+  // against the real target company's tenant DB — NOT a shared staging DB.
+  fork_module: require('./forkModule'),
   // AIDA roadmap item 4b: tenant-facing "report a bug/feature" button.
   // Two stages, two separate human-approval gates:
   //   user_reported_issue (stage 1, "plan") — classifies frontend/backend,

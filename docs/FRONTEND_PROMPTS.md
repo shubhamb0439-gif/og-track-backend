@@ -5421,3 +5421,23 @@ make sure whatever refetches the page's other data also refetches this).
    scope for this prompt).
 5. Delete the vendor-attributed Inward entry from the Inward/Outward screen — confirm it
    disappears from both the item's and the vendor's detail pages.
+
+## 88. Bespoke per-company module forking — no frontend change needed for the API layer (informational)
+
+**Status: no frontend work required for this one — read this before touching anything related to
+"module forking" or "bespoke modules" so nobody spends time solving a problem that doesn't exist.**
+
+Backend context: a master/group admin can now ask AIDA (via chat or their own connected Claude) to
+fork an existing base module (e.g. Inventory) into a bespoke, per-company COPY of its backend route
+code — e.g. Cajo gets its own copy of the inventory logic with a custom field or a different business
+rule, while every other company keeps running the shared base module completely unchanged
+(`src/utils/moduleVariantDispatch.js`, `companies.module_overrides`).
+
+**The API path never changes.** A bespoke-forked company's frontend still calls the exact same
+endpoint it always has (e.g. `GET /api/cajo/inventory/items`) — the backend's dispatch wrapper
+transparently routes that request to the bespoke copy instead of the base module's code, with zero
+involvement from the frontend. So unless a specific fork's response shape genuinely changes (a new
+field, a changed validation message), there is nothing to wire up here — don't add any
+`module_overrides`-aware branching to the API client "just in case." If a particular bespoke fork
+later needs its own UI (not just backend behavior), that'll come as its own separate, specific prompt
+describing exactly what's different — not a generic mechanism to build ahead of time.
