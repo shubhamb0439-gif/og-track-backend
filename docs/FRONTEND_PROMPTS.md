@@ -5441,3 +5441,101 @@ field, a changed validation message), there is nothing to wire up here — don't
 `module_overrides`-aware branching to the API client "just in case." If a particular bespoke fork
 later needs its own UI (not just backend behavior), that'll come as its own separate, specific prompt
 describing exactly what's different — not a generic mechanism to build ahead of time.
+
+## 89. Manufacturing — "Add Document" on each individual serialized UNIT (Prompt 75 follow-up)
+
+**Status: backend built and tested (105/106 tests pass, 1 pre-existing skip). SQL patch written
+(`sql/patch_mfg_assembly_unit_documents.sql`) but NOT yet run against any tenant database — ask
+Shubham to confirm it's been applied to Cajo before testing this end to end.** Prompt 75 let a
+document (test report, QC cert, photo) be attached to a whole assembly BATCH (e.g. "CI001I-1 —
+Compact UV, 3 units"). This extends the exact same idea one level deeper: a document can now also
+be attached to ONE specific serialized UNIT inside that batch (e.g. just "Unit #1", serial
+`CCU2026CCI002I-1`) — for paperwork that belongs to that one physical device, not the whole batch
+(e.g. its own individual calibration certificate).
+
+This is the screen the request came from — the Unit list inside an expanded batch row, with each
+unit's own serial/status shown (`Unit #1 ... CCU2026CCI002I-1 ... Delivered`). There is currently no
+way to attach anything at this row level — only at the batch header above it.
+
+**How it works — identical two-step flow as Prompt 75, just nested one level under a unit:**
+
+**1. Upload the file (existing endpoint, unchanged):**
+```
+POST /api/:slug/upload
+Content-Type: multipart/form-data, field name "file"
+```
+Response (unchanged): `{ "url": "...", "name": "...", "type": "...", "size": ... }`
+
+**2. Attach it to the UNIT (NEW):**
+```
+POST /api/:slug/manufacturing/assemblies/:id/units/:unitId/documents
+{ "fileUrl": "<url from step 1>", "fileName": "<name>", "fileType": "<type>", "fileSize": <size> }
+```
+`:unitId` is the unit's own `id` (already present on every object in the assembly's `units` array —
+NOT the serial number). Response: that unit's own object (same shape as one entry in `GET
+/assemblies/:id`'s `units` array) plus its `documents` array:
+```json
+{ "...unit fields (id, serialNumber, status, ...)...", "documents": [
+  { "id": "mad_...", "assemblyId": "asm_...", "assemblyUnitId": "au_...", "fileUrl": "https://...",
+    "fileName": "Calibration-Unit1.pdf", "fileType": "application/pdf", "fileSize": 102400,
+    "createdBy": "user_...", "createdAt": "2026-12-24T..." }
+] }
+```
+400 if `fileUrl`/`fileName` is missing; 404 if the assembly or that unit doesn't exist.
+
+**3. Remove a document from a unit (NEW):**
+```
+DELETE /api/:slug/manufacturing/assemblies/:id/units/:unitId/documents/:docId
+```
+Same response shape as above (unit + remaining `documents`). 404 if the unit or that specific
+document doesn't exist, or if that document belongs to a different unit.
+
+**4. `GET /api/:slug/manufacturing/assemblies/:id`** (existing endpoint) — every entry in the
+`units` array now also has its own `documents` array (same shape as above, newest first, empty
+when none). This is separate from the assembly-level `documents` field already on the top-level
+response — a unit's own documents are never mixed into the batch-level list, and vice versa.
+
+**5. `GET /api/:slug/manufacturing/units/:serial`** (existing single-unit traceability lookup) —
+the `unit` object in the response now also has its own `documents` array (same as above). The
+top-level `documents` field in that response is unchanged and still means the batch-level list.
+
+```
+Frontend changes:
+
+1. In the expanded Unit list under a batch (the screen this request came from — "Unit #1 ...
+   CCU2026CCI002I-1 ... Delivered"), add a small "Add Document"/paperclip icon-button on each unit
+   row, same visual treatment as the existing per-assembly one from Prompt 75. Clicking it should:
+   a. Open a file picker.
+   b. POST the file to /api/:slug/upload, then POST the result to
+      /api/:slug/manufacturing/assemblies/:id/units/:unitId/documents.
+   c. Show a small badge with that unit's document count next to the paperclip (hidden/zero-state
+      when there are none) — same convention as the batch-level badge.
+2. Expanding a unit row (or however unit detail is shown today) should render that unit's own
+   `documents` list: file name (clickable -> opens fileUrl in a new tab), file type/size,
+   uploaded-by/date, and a remove (x) button per row calling
+   DELETE /api/:slug/manufacturing/assemblies/:id/units/:unitId/documents/:docId.
+3. This works identically regardless of the unit's own status (Delivered, in stock, etc.) — don't
+   hide or disable it based on status, same reasoning as Prompt 75's batch-level version.
+4. Listen for the existing `mfg:assembly_unit_updated` socket event (new — mirrors the existing
+   `mfg:assembly_updated` event Prompt 75 already listens for) to keep a unit's document badge/list
+   in sync live when another user adds/removes a document on it.
+5. Don't confuse this with the batch-level "Add Document" from Prompt 75, which still exists
+   unchanged — a batch and its individual units each have their own, separate documents now.
+```
+
+### How to test
+
+1. Ask Shubham to confirm `sql/patch_mfg_assembly_unit_documents.sql` has been run against Cajo's
+   tenant database before testing any of this — without it, these new endpoints 500 (the column
+   they write to doesn't exist yet).
+2. Expand a batch with more than one unit, click the new paperclip on one specific unit, attach a
+   PDF. Confirm it shows up on THAT unit only — the other units in the same batch, and the batch's
+   own Prompt-75 "Add Document" section, must stay unaffected.
+3. Refresh the page — confirm the unit's document and badge count survive the refresh.
+4. Remove the document from that unit — confirm it disappears and the badge returns to its
+   zero-state.
+5. Open that same unit via the serial-number traceability lookup (`GET /units/:serial`, wherever
+   that's surfaced in the UI) — confirm the same document shows up there too.
+6. Attach a document to a batch-level (Prompt 75) section and to one of its units separately —
+   confirm the two lists never mix: the batch's documents never show on a unit, and a unit's
+   documents never show on the batch.

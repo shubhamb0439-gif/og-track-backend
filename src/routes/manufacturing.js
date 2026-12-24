@@ -4,7 +4,7 @@ const { recomputeItemStock, consumeStockFIFO, createLot, distributeConsumptionAc
 const { parsePendingDetails, mapAssembly, toDateOnly } = require('../utils/mfgAssemblyMap');
 const { verifyToken } = require('../utils/auth');
 const { recomputeCustomerPoStatus } = require('../utils/poFulfilment');
-const { documentCountsByAssembly, documentsForAssembly } = require('../utils/assemblyDocuments');
+const { documentCountsByAssembly, documentsForAssembly, documentsByUnit, documentsForUnit } = require('../utils/assemblyDocuments');
 
 // ── Assembly date + created-by helpers ────────────────────────────────────────
 
@@ -834,6 +834,14 @@ router.get('/assemblies/:id', async (req, res) => {
     const componentNameById = Object.fromEntries(components.map(c => [c.id, c.name]));
     const componentSerialTrackedById = Object.fromEntries(components.map(c => [c.id, !!c.serial_tracked]));
 
+    // Per-unit documents (test reports/QC certs attached to one specific
+    // serialized unit, not the whole batch) — one batched query for every
+    // unit in this assembly. Fails soft to an empty Map (see
+    // utils/assemblyDocuments.js) rather than 500ing the whole page.
+    const documentsByUnitId = await documentsByUnit(req.db, units.map(u => u.id), {
+      onError: (e) => console.warn(`[manufacturing] GET /assemblies/:id: unit document lookup failed, defaulting to [] (${e.message})`),
+    });
+
     const unitsWithComponents = units.map(u => {
       const componentsUsed = [];
       for (const i of itemsEnriched) {
@@ -859,7 +867,7 @@ router.get('/assemblies/:id', async (req, res) => {
       // and must win even if this lookup ever disagrees; only the
       // delivery/sale-number detail is layered on from the richer lookup.
       const { sold: _sold, ...saleDetail } = saleStatusByUnit.get(u.id) || NO_SALE_STATUS;
-      return { ...mapAssemblyUnit(u), componentsUsed, ...saleDetail };
+      return { ...mapAssemblyUnit(u), componentsUsed, ...saleDetail, documents: documentsByUnitId.get(u.id) || [] };
     });
 
     let shortages = null;
@@ -937,14 +945,19 @@ router.get('/units/:serial', async (req, res) => {
     const { sold: _sold, ...saleDetail } = (await unitSaleStatusByUnit(req.db, [unit.id], {
       onError: (e) => console.warn(`[manufacturing] GET /units/:serial: unit sale/delivery status lookup failed, defaulting to none (${e.message})`),
     })).get(unit.id) || NO_SALE_STATUS;
-    // Documents belong to the ASSEMBLY (a whole build), not the one unit, but
-    // surfaced here too so a traceability lookup by serial can show them
-    // without a second request. Fails soft to [] (see utils/assemblyDocuments.js).
+    // Batch-level documents (the whole build's paperwork) are surfaced here
+    // too so a traceability lookup by serial can show them without a second
+    // request. Fails soft to [] (see utils/assemblyDocuments.js).
     const documents = await documentsForAssembly(req.db, asm.id, {
       onError: (e) => console.warn(`[manufacturing] GET /units/:serial: document lookup failed for ${asm.id}, defaulting to [] (${e.message})`),
     });
+    // This specific unit's OWN documents (e.g. its individual test report) —
+    // separate list from the batch-level one above.
+    const unitDocuments = await documentsForUnit(req.db, unit.id, {
+      onError: (e) => console.warn(`[manufacturing] GET /units/:serial: unit document lookup failed for ${unit.id}, defaulting to [] (${e.message})`),
+    });
     res.json({
-      unit: { ...mapAssemblyUnit(unit), ...saleDetail },
+      unit: { ...mapAssemblyUnit(unit), ...saleDetail, documents: unitDocuments },
       assembly: mapAssembly(asm), components: items.map(mapAssemblyItem), documents,
     });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1770,6 +1783,54 @@ router.delete('/assemblies/:id/documents/:docId', async (req, res) => {
 
     req.io.to(req.company.slug).emit('mfg:assembly_updated', mapAssembly(savedAssembly));
     res.json({ ...mapAssembly(savedAssembly), documents });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// POST /api/:slug/manufacturing/assemblies/:id/units/:unitId/documents —
+// attach a document to ONE specific serialized unit within this assembly
+// (e.g. that unit's own test report/QC cert), not the whole batch. Same
+// body shape and upload-then-record pattern as the assembly-level documents
+// endpoint above. Not restricted to on_hold/built status, same reasoning.
+router.post('/assemblies/:id/units/:unitId/documents', async (req, res) => {
+  try {
+    const asm = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
+    if (!asm) return res.status(404).json({ error: 'Assembly not found' });
+    const unit = await req.db('mfg_assembly_units').where({ id: req.params.unitId, assembly_id: asm.id }).first();
+    if (!unit) return res.status(404).json({ error: 'Unit not found on this assembly' });
+
+    const { fileUrl, fileName, fileType, fileSize } = req.body;
+    if (!fileUrl) return res.status(400).json({ error: 'fileUrl is required' });
+    if (!fileName) return res.status(400).json({ error: 'fileName is required' });
+
+    const id = 'mad_' + Date.now() + Math.random().toString(36).slice(2, 6);
+    await req.db('mfg_assembly_documents').insert({
+      id, assembly_id: asm.id, assembly_unit_id: unit.id,
+      file_url: fileUrl, file_name: fileName,
+      file_type: fileType || null, file_size: fileSize != null ? Number(fileSize) : null,
+      created_by: req.user?.userId || null,
+    });
+
+    const documents = await documentsForUnit(req.db, unit.id);
+    req.io.to(req.company.slug).emit('mfg:assembly_unit_updated', { ...mapAssemblyUnit(unit), documents });
+    res.json({ ...mapAssemblyUnit(unit), documents });
+  } catch (e) { res.status(400).json({ error: e.message }); }
+});
+
+// DELETE /api/:slug/manufacturing/assemblies/:id/units/:unitId/documents/:docId
+router.delete('/assemblies/:id/units/:unitId/documents/:docId', async (req, res) => {
+  try {
+    const asm = await req.db('mfg_assemblies').where({ id: req.params.id }).first();
+    if (!asm) return res.status(404).json({ error: 'Assembly not found' });
+    const unit = await req.db('mfg_assembly_units').where({ id: req.params.unitId, assembly_id: asm.id }).first();
+    if (!unit) return res.status(404).json({ error: 'Unit not found on this assembly' });
+    const doc = await req.db('mfg_assembly_documents').where({ id: req.params.docId, assembly_unit_id: unit.id }).first();
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+
+    await req.db('mfg_assembly_documents').where({ id: req.params.docId }).delete();
+
+    const documents = await documentsForUnit(req.db, unit.id);
+    req.io.to(req.company.slug).emit('mfg:assembly_unit_updated', { ...mapAssemblyUnit(unit), documents });
+    res.json({ ...mapAssemblyUnit(unit), documents });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
