@@ -68,7 +68,16 @@ function isAvailable(tool, context) {
   const required = tool.requiredModules || [];
   if (required.includes(UNIVERSAL_SENTINEL_MODULE)) return true;
   const isMasterAdminTool = required.includes(MASTERADMIN_SENTINEL_MODULE);
-  if (context.kind === 'masteradmin') return isMasterAdminTool;
+  if (context.kind === 'masteradmin') {
+    if (!isMasterAdminTool) return false;
+    // requiredAdminRole further narrows a masteradmin-gated tool to a
+    // specific adminRole (e.g. 'super_admin') — e.g. devops.js's coding-agent
+    // tools, which must stay out of reach for group_admin until a properly
+    // scoped per-company flow exists for them. Absent = every masteradmin
+    // role sees it, same as before this field existed.
+    if (tool.requiredAdminRole && context.adminRole !== tool.requiredAdminRole) return false;
+    return true;
+  }
   if (isMasterAdminTool) return false;
   if (required.length === 0) return true;
   return required.some((m) => (context.enabledModules || []).includes(m));

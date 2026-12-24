@@ -31,6 +31,7 @@ module.exports = [
       "anything from the repo. Runs as a background job — returns a job id immediately; call " +
       'dev_get_job_status with that id later to get the actual report.',
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
+    requiredAdminRole: 'super_admin',
     inputSchema: {
       type: 'object',
       properties: {
@@ -97,6 +98,7 @@ module.exports = [
       "awaiting_approval. Unlike dev_repo_diagnose, this can execute code (npm install/test) — but " +
       'only inside the disposable sandbox, which never has real credentials.',
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
+    requiredAdminRole: 'super_admin',
     inputSchema: {
       type: 'object',
       properties: {
@@ -147,6 +149,7 @@ module.exports = [
       'Never merges or goes to production automatically. Runs as a background job — returns a job id ' +
       'immediately; ask me to check on it later.',
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
+    requiredAdminRole: 'super_admin',
     inputSchema: {
       type: 'object',
       properties: {
@@ -218,6 +221,7 @@ module.exports = [
       "second job/PR with no knowledge of the first. The job stays at awaiting_approval afterward either " +
       "way — still needs dev_approve_job/dev_reject_job exactly as before; nothing merges automatically.",
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
+    requiredAdminRole: 'super_admin',
     inputSchema: {
       type: 'object',
       properties: {
@@ -256,6 +260,7 @@ module.exports = [
       "Read that preview back to the user (which repo(s)/PR(s) this would merge) and wait for their explicit yes " +
       "in their NEXT message. Only then call this again with the exact same jobId plus confirmed: true.",
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
+    requiredAdminRole: 'super_admin',
     inputSchema: {
       type: 'object',
       properties: {
@@ -292,6 +297,7 @@ module.exports = [
       "SAFETY: call this WITHOUT confirmed first to preview what would be closed; only call again with " +
       "confirmed: true after the user explicitly confirms in their next message.",
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
+    requiredAdminRole: 'super_admin',
     inputSchema: {
       type: 'object',
       properties: {
