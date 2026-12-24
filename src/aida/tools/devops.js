@@ -99,6 +99,10 @@ module.exports = [
       'only inside the disposable sandbox, which never has real credentials.',
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
     requiredAdminRole: 'super_admin',
+    // The MCP connector uses the raw repo_* tools (codingAgentRaw.js,
+    // "free_edit" mode) instead — the admin's own Claude reads/edits/tests
+    // the repo directly rather than delegating to this job queue.
+    hiddenFromMcp: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -150,6 +154,10 @@ module.exports = [
       'immediately; ask me to check on it later.',
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
     requiredAdminRole: 'super_admin',
+    // The MCP connector uses the raw repo_* tools (codingAgentRaw.js)
+    // instead — the admin's own Claude writes the new module's code
+    // directly rather than delegating to this job queue.
+    hiddenFromMcp: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -222,6 +230,7 @@ module.exports = [
       "way — still needs dev_approve_job/dev_reject_job exactly as before; nothing merges automatically.",
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
     requiredAdminRole: 'super_admin',
+    hiddenFromMcp: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -261,6 +270,10 @@ module.exports = [
       "in their NEXT message. Only then call this again with the exact same jobId plus confirmed: true.",
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
     requiredAdminRole: 'super_admin',
+    // The MCP connector uses repo_merge_pr instead (codingAgentRaw.js) —
+    // same two-step confirm-then-act UX, but merging the sandbox's own
+    // tracked PR rather than an arbitrary job id.
+    hiddenFromMcp: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -298,6 +311,8 @@ module.exports = [
       "confirmed: true after the user explicitly confirms in their next message.",
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
     requiredAdminRole: 'super_admin',
+    // The MCP connector uses repo_close_pr instead (codingAgentRaw.js).
+    hiddenFromMcp: true,
     inputSchema: {
       type: 'object',
       properties: {

@@ -56,6 +56,11 @@ function buildMcpMasterAdminContext(req) {
     adminRole: req.admin.adminRole || 'super_admin',
     groupId: req.admin.groupId || null,
     enabledModules: [MASTERADMIN_SENTINEL_MODULE],
+    // Lets toolRegistry.js hide a tool specifically from the MCP connector
+    // (hiddenFromMcp: true) while keeping it visible to AIDA's own in-house
+    // master-admin chat (contextBuilder.js's buildMasterAdminContext never
+    // sets this, so it stays falsy there).
+    viaMcp: true,
     authHeader: req.headers.authorization,
     currentPage: null,
     currentModule: null,

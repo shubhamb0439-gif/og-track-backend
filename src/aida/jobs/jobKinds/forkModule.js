@@ -12,7 +12,7 @@ const {
   mergePullRequest, closePullRequest,
 } = require('../../codingAgent/github');
 const { FORKABLE_MODULES } = require('../../../utils/moduleVariantDispatch');
-const { provisionModulesForExistingCompany } = require('../../../utils/provisioning');
+const { finalizeModuleFork } = require('../../../utils/moduleForkFinalize');
 
 /**
  * Bespoke per-company module forking — "AIDA, change Inventory for Cajo
@@ -294,34 +294,20 @@ module.exports = {
       await mergePullRequest({ owner, repo: repoName, token: config.aida.codingAgent.githubToken, pullNumber: backendPr.number });
       await appendEvent(job.id, 'merged', { prNumber: backendPr.number });
 
-      const company = await coreDb('companies').where({ id: companyId }).first();
-      if (!company) {
-        await updateStatus(job.id, 'failed', { errorMessage: 'Merged, but the target company no longer exists — module_overrides was not written.' });
+      try {
+        const { override } = await finalizeModuleFork({ companyId, baseModuleKey, variantRouteFile, variantSchemaFile });
+        await appendEvent(job.id, 'module_override_written', { baseModuleKey, override });
+        if (variantSchemaFile) await appendEvent(job.id, 'variant_schema_provisioned', { schemaFile: variantSchemaFile });
+      } catch (e) {
+        // The merge already succeeded — a finalize failure here needs a
+        // human to re-run it manually, not a silent "completed" status that
+        // hides it.
+        await updateStatus(job.id, 'failed', {
+          errorMessage: `Merged, but finishing the fork failed: ${e.message}. Re-run module_overrides/provisioning for this company manually.`,
+          result: { ...job.result, merged: true },
+        });
+        await appendEvent(job.id, 'finalize_failed', { error: e.message });
         return;
-      }
-      let overrides;
-      try { overrides = JSON.parse(company.module_overrides || '{}'); } catch { overrides = {}; }
-      overrides[baseModuleKey] = { routeFile: variantRouteFile, schemaFile: variantSchemaFile || null };
-      await coreDb('companies').where({ id: companyId }).update({ module_overrides: JSON.stringify(overrides), updated_at: new Date() });
-      await appendEvent(job.id, 'module_override_written', { baseModuleKey, override: overrides[baseModuleKey] });
-
-      if (variantSchemaFile) {
-        const enabledModules = JSON.parse(company.enabled_modules || '[]');
-        const freshCompany = { ...company, module_overrides: JSON.stringify(overrides) };
-        try {
-          await provisionModulesForExistingCompany(freshCompany, enabledModules);
-          await appendEvent(job.id, 'variant_schema_provisioned', { schemaFile: variantSchemaFile });
-        } catch (e) {
-          // The merge and the override write already succeeded — a schema
-          // provisioning failure here needs a human to re-run provisioning
-          // manually, not a silent "completed" status that hides it.
-          await updateStatus(job.id, 'failed', {
-            errorMessage: `Merged and module_overrides written, but provisioning the new schema file failed: ${e.message}. Re-run provisioning for this company manually.`,
-            result: { ...job.result, merged: true, overrideWritten: true },
-          });
-          await appendEvent(job.id, 'variant_schema_provision_failed', { error: e.message });
-          return;
-        }
       }
 
       await updateStatus(job.id, 'completed', { result: { ...job.result, merged: true, overrideWritten: true } });

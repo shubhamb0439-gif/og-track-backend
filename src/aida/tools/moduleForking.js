@@ -63,6 +63,10 @@ module.exports = [
       'job — returns a job id immediately; call dev_get_job_status with that id to check progress, or ' +
       'dev_revise_job to tweak the open PR before approval.',
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
+    // The MCP connector uses repo_fork_module_file instead (codingAgentRaw.js)
+    // — the admin's own Claude copies and edits the variant file directly
+    // rather than delegating the whole fork to this job queue.
+    hiddenFromMcp: true,
     inputSchema: {
       type: 'object',
       properties: {

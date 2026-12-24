@@ -65,6 +65,11 @@ function isAvailable(tool, context) {
   // available" regardless of enabledModules (see hr.js's own comment on
   // requiredModules: []). Checked first and returns unconditionally.
   if (context.toolWhitelist) return context.toolWhitelist.includes(tool.name);
+  // A tool can be hidden specifically from the MCP connector (the old
+  // job-queue coding-agent tools — see devops.js/moduleForking.js) while
+  // staying visible to AIDA's own in-house master-admin chat, which never
+  // sets context.viaMcp. See src/utils/mcp/context.js.
+  if (tool.hiddenFromMcp && context.viaMcp) return false;
   const required = tool.requiredModules || [];
   if (required.includes(UNIVERSAL_SENTINEL_MODULE)) return true;
   const isMasterAdminTool = required.includes(MASTERADMIN_SENTINEL_MODULE);
