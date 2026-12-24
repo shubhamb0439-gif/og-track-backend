@@ -76,25 +76,40 @@ module.exports = [
     category: 'Developer Tools',
     description:
       'Clone an authorized GitHub repo into a fresh disposable sandbox and start a coding session. ' +
-      'Returns a sandboxId — pass it to every other repo_* tool for the rest of this task. Two modes: ' +
-      '"strict_new_files_only" (default) only lets you CREATE new files (plus adding lines, never ' +
-      'changing/removing, to src/server.js or src/utils/provisioning.js) — use this for anything that ' +
-      "should be mechanically safe, e.g. a brand-new module or a bespoke per-company module fork. " +
-      '"free_edit" allows editing any existing file too (real bug fixes) — only available to a ' +
-      'super_admin. Nothing is pushed anywhere until you call repo_push_and_open_pr.',
+      'Returns a sandboxId — pass it to every other repo_* tool for the rest of this task. ' +
+      'IMPORTANT — the person asking is very likely NOT technical and will never say "frontend" or ' +
+      '"backend": YOU decide which repo(s) a request needs, from what the request is actually about, ' +
+      'never by asking them to specify. As a rule of thumb — anything about how something LOOKS or ' +
+      'behaves on screen (a dashboard, a page, a button, colors/layout, "redesign X", "add a filter to ' +
+      'this screen") is the frontend repo; anything about data, calculations, validation, an API, a ' +
+      'database field, or "fix a bug in how X is calculated/saved" is the backend repo. Pass "frontend" ' +
+      'or "backend" for `repo` (plain words, not an owner/repo string) and it resolves automatically — ' +
+      'open sandboxes in both, one at a time, for a request that genuinely spans both layers. Only ask ' +
+      'the human which repo if you are truly unable to tell after reasoning about what they asked for. ' +
+      'Two modes: "strict_new_files_only" (default) only lets you CREATE new files (plus adding lines, ' +
+      'never changing/removing, to a small set of registration files) — use this for anything that ' +
+      'should be mechanically safe, e.g. a brand-new module or a bespoke per-company module fork. ' +
+      '"free_edit" allows editing any existing file too (e.g. redesigning/fixing something that already ' +
+      'exists) — only available to a super_admin. Nothing is pushed anywhere until you call ' +
+      'repo_push_and_open_pr.',
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
     inputSchema: {
       type: 'object',
       properties: {
-        repo: { type: 'string', description: "GitHub 'owner/repo' full name, e.g. 'my-org/my-repo'." },
+        repo: { type: 'string', description: 'Either "frontend" or "backend" (preferred — resolves automatically), or a full GitHub "owner/repo" name if you already know it.' },
         ref: { type: 'string', description: 'Branch/tag/commit to start from. Defaults to "main".' },
-        mode: { type: 'string', enum: [STRICT, FREE], description: `Defaults to "${STRICT}". "${FREE}" requires super_admin.` },
+        mode: { type: 'string', enum: [STRICT, FREE], description: `Defaults to "${STRICT}". Use "${FREE}" for editing something that already exists (e.g. a dashboard redesign) — requires super_admin.` },
       },
       required: ['repo'],
     },
     async handler(context, { repo, ref, mode }) {
+      const mb = config.aida.moduleBuilder;
+      const alias = String(repo || '').trim().toLowerCase();
+      if (alias === 'frontend' && mb.frontendRepo) repo = mb.frontendRepo;
+      else if (alias === 'backend' && mb.backendRepo) repo = mb.backendRepo;
+
       if (!config.aida.authorizedRepos.includes(repo)) {
-        return { error: `Repo "${repo}" is not authorized for AIDA repo access.`, authorizedRepos: config.aida.authorizedRepos };
+        return { error: `Repo "${repo}" is not authorized for AIDA repo access. Pass "frontend" or "backend" instead of guessing an owner/repo name.`, authorizedRepos: config.aida.authorizedRepos };
       }
       const effectiveMode = mode === FREE ? FREE : STRICT;
       if (effectiveMode === FREE && context.adminRole !== 'super_admin') {
