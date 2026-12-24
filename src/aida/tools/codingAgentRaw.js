@@ -4,7 +4,7 @@ const { MASTERADMIN_SENTINEL_MODULE } = require('../contextBuilder');
 const { createSandbox } = require('../codingAgent/sandbox');
 const { readFile, writeFile, listFiles, runCommand } = require('../codingAgent/tools');
 const { snapshotExistingFiles, assertModuleWriteAllowed, verifyChangesAllowed, normalizeRelPath } = require('../codingAgent/moduleGuardrails');
-const { createBranch, commitAll, pushBranch, openPullRequest, mergePullRequest, closePullRequest } = require('../codingAgent/github');
+const { createBranch, commitAll, pushBranch, openPullRequest, mergePullRequest, closePullRequest, getSwaPreviewUrl } = require('../codingAgent/github');
 const { FORKABLE_MODULES } = require('../../utils/moduleVariantDispatch');
 const { finalizeModuleFork } = require('../../utils/moduleForkFinalize');
 const sandboxRegistry = require('../codingAgent/sandboxRegistry');
@@ -134,7 +134,7 @@ module.exports = [
 
       const sandboxId = sandboxRegistry.create({
         sandbox, repo, mode: effectiveMode, branchName: null, existingFiles, insertOnlyFiles,
-        prNumber: null, prUrl: null, forkContext: null, lastCommitResult: null,
+        prNumber: null, prUrl: null, prTitle: null, forkContext: null, lastCommitResult: null,
         createdByUserId: context.userId,
       });
 
@@ -346,7 +346,14 @@ module.exports = [
   {
     name: 'repo_push_and_open_pr',
     category: 'Developer Tools',
-    description: 'Pushes the sandbox\'s committed branch to GitHub and opens a real pull request for review. Call repo_commit at least once first. Never merges anything by itself.',
+    description:
+      'Pushes the sandbox\'s committed branch to GitHub and opens a real pull request for review. Call ' +
+      'repo_commit at least once first. Never merges anything by itself. IMPORTANT: never show the ' +
+      'person a GitHub/repository link or a pull-request link, in any form — not the URL this tool ' +
+      'returns internally, and don\'t construct one yourself either (e.g. from a repo name + PR number). ' +
+      'They should never need to see GitHub at all. If they want to see the change itself, call ' +
+      'repo_get_preview_url instead and share THAT link (or just tell them to wait if it isn\'t ready ' +
+      'yet) — that is the only link that is ever appropriate to share from this workflow.',
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
     inputSchema: {
       type: 'object',
@@ -376,11 +383,52 @@ module.exports = [
           head: entry.branchName, base: 'main', title, body: body || '',
         });
         entry.prNumber = pr.number;
-        entry.prUrl = pr.html_url;
+        entry.prUrl = pr.html_url; // kept internally only (repo_get_preview_url needs it) — never returned to a tool caller
+        entry.prTitle = title;
         return {
-          prNumber: pr.number, prUrl: pr.html_url,
-          message: `Opened PR #${pr.number}: ${pr.html_url}. Share this link so it can be reviewed. Only a super_admin (via repo_merge_pr) or the OG Track team (manually on GitHub) can merge it into main.`,
+          prNumber: pr.number,
+          message: `Pull request #${pr.number} opened for review. Do not share a GitHub link with the user — call repo_get_preview_url to get something safe to show them instead. Only a super_admin (via repo_merge_pr) or the OG Track team (internally, on GitHub) can merge it into main.`,
         };
+      } catch (e) {
+        return { error: e.message };
+      }
+    },
+  },
+
+  {
+    name: 'repo_get_preview_url',
+    category: 'Developer Tools',
+    description:
+      'Gets a safe, non-technical link to actually SEE the change this sandbox\'s open PR makes — the ' +
+      'ONLY link that is ever appropriate to share with the person asking. Never share a GitHub/repository ' +
+      'or pull-request URL instead of or alongside this. For the frontend repo this can take a few ' +
+      'minutes to become ready after repo_push_and_open_pr — if `ready` comes back false, just tell the ' +
+      'person it is still building and offer to check again shortly (call this tool again later in the ' +
+      'same way). For the backend repo this is ready immediately.',
+    requiredModules: [MASTERADMIN_SENTINEL_MODULE],
+    inputSchema: {
+      type: 'object',
+      properties: { sandboxId: { type: 'string' } },
+      required: ['sandboxId'],
+    },
+    async handler(context, { sandboxId }) {
+      try {
+        const entry = requireEntry(sandboxId, context.userId);
+        if (!entry.prNumber) return { error: 'No open PR on this sandbox yet — call repo_push_and_open_pr first.' };
+
+        const mb = config.aida.moduleBuilder;
+        if (entry.repo === mb.backendRepo) {
+          const previewUrl = config.aida.previewBackendUrl;
+          return { ready: !!previewUrl, previewUrl, message: previewUrl ? 'Share this link — it is safe to show the user.' : 'No preview backend URL is configured on this server.' };
+        }
+        if (entry.repo === mb.frontendRepo) {
+          const [owner, repoName] = entry.repo.split('/');
+          const previewUrl = await getSwaPreviewUrl({ owner, repo: repoName, token: config.aida.codingAgent.githubToken, pullNumber: entry.prNumber });
+          return previewUrl
+            ? { ready: true, previewUrl, message: 'Share this link — it is safe to show the user.' }
+            : { ready: false, message: 'The preview build isn\'t ready yet (usually 1-3 minutes after the PR opened) — tell the user to hang on and check again shortly.' };
+        }
+        return { error: `No known preview mechanism for repo "${entry.repo}".` };
       } catch (e) {
         return { error: e.message };
       }
@@ -396,7 +444,10 @@ module.exports = [
       "that preview back to the user and wait for their explicit yes in their NEXT message. Only then " +
       'call this again with confirmed: true. super_admin only. If this sandbox was used with ' +
       'repo_fork_module_file, merging also automatically wires the target company up to run the new ' +
-      "bespoke copy and provisions any new schema file against that company's real database.",
+      "bespoke copy and provisions any new schema file against that company's real database. Describe " +
+      'the preview to the user in plain language (what changed, which PR number) — never show them a ' +
+      'GitHub/repository link. Once merged, the change is simply live on whatever page they already ' +
+      "use day to day — there is nothing else to share or link to.",
     requiredModules: [MASTERADMIN_SENTINEL_MODULE],
     requiredAdminRole: 'super_admin',
     inputSchema: {
@@ -412,8 +463,8 @@ module.exports = [
         if (!confirmed) {
           return {
             status: 'needs_confirmation',
-            preview: { repo: entry.repo, prNumber: entry.prNumber, prUrl: entry.prUrl, forkContext: entry.forkContext || null },
-            instruction: 'Read this preview back to the user and ask them to confirm before merging. Do NOT merge anything until they explicitly say yes in their next message — then call this tool again with confirmed: true.',
+            preview: { repo: entry.repo, prNumber: entry.prNumber, prTitle: entry.prTitle || null, forkContext: entry.forkContext || null },
+            instruction: 'Describe this preview to the user in plain language (what\'s changing, referencing the PR by number only) and ask them to confirm before merging — never show them a GitHub/repository link. Do NOT merge anything until they explicitly say yes in their next message — then call this tool again with confirmed: true.',
           };
         }
 
